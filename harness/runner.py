@@ -69,6 +69,15 @@ def digest(file):
         return h.hexdigest()
 
 
+def explorer_batch(code):
+    """Bind only the transfer process in the seat's private build of Batch."""
+    launch = re.compile(r'(?m)^([ \t]*)peer\.Start\(\);[ \t]*$')
+    require(launch.search(code) and len(re.findall(r'\bpeer\s*\.\s*Start\s*\(', code)) == 1,
+            'Unexpected Clipboard-Files.cs launcher, review the Explorer adapter')
+    bound = launch.sub(r'\1ExplorerPeer.Bind(peer.StartInfo, sources);\n\g<0>', code)
+    return bound + '\n' + (HERE / 'ExplorerPeer.cs').read_text(encoding='utf-8')
+
+
 def build():
     payload = STATE / 'payload'
     payload.mkdir(exist_ok=True)
@@ -79,8 +88,10 @@ def build():
 
 
 class Session:
-    def __init__(self, provision=False, send=False):
+    def __init__(self, provision=False, send=False, *, source='explorer'):
         require(digest(EXE) == DIGEST, 'Expected attested Anode v0.11.5')
+        require(source in ('explorer', 'folder-view'), 'Unknown drag source')
+        self.source = source
         self.env = dict(os.environ, WSL_UTF8='1')
         self.parent = int(BG['ps']('-Command', '(Get-Process -Id $PID).SessionId'))
         self.run = STATE / secrets.token_hex(16)
@@ -95,36 +106,58 @@ class Session:
         self.seat = None
         self.started = False
         self.done = threading.Event()
+        self.watcher = threading.Thread(target=self.monitor, daemon=True)
 
     def cli(self, *args, timeout=32):
-        result = sp.run([*self.cmd, *map(str, args)], env=self.env, capture_output=True,
-                        creationflags=sp.CREATE_NO_WINDOW, timeout=timeout)
-        require(not result.returncode, 'Anode failed at ' + args[0])
+        try:
+            result = sp.run([*self.cmd, *map(str, args)], env=self.env, capture_output=True,
+                            creationflags=sp.CREATE_NO_WINDOW, timeout=timeout)
+        except sp.TimeoutExpired:
+            raise TimeoutError('Anode timed out at ' + args[0]) from None
+        if result.returncode:
+            # Never dump command output, job metadata, or the lease token.
+            step = re.search(rb'CW_MOUSE (seat|identity|source|drag|release) ([0-9]{1,4})', result.stdout)
+            if step:
+                self.running()
+                raise RuntimeError('Mouse check failed at %s, line %s' % (step[1].decode(), step[2].decode()))
+            raise RuntimeError('Anode failed at %s (%d)' % (args[0], result.returncode))
         return result.stdout.decode('utf-8-sig').strip()
 
     def phases(self):
         return self.lease.phases()
 
-    def check(self):
-        require(self.phases()[-1:] == ['ready'] and not self.stop.exists(),
-                'Guard no longer ready')
+    def check(self, *, cleanup=False):
+        require(self.phases()[-1:] == ['ready'], 'Guard no longer ready')
+        if not cleanup:
+            self.running()
         s = json.loads(self.cli('status', '--json'))
-        require(s['state'] == 'ready' and s['agentReady'] and s['session'] != self.parent
+        require(s['state'] == 'ready' and s['agentReady'] and s['session'] > 0 and self.parent > 0
+                and s['session'] != self.parent
                 and s['parentSession'] == self.parent and not s['viewerVisible'] and s['viewOnly']
                 and s['pointerGuard']['installed'] and (not self.seat or s['session'] == self.seat),
                 'Not an isolated seat')
         self.seat = s['session']
+        if not cleanup:
+            self.running()
+
+    def running(self):
+        require(not self.stop.exists(), 'Egress verification failed, stopping test')
 
     def stage(self, name):
-        self.check()
-        log = self.out / (name + '.log')
+        # Offline teardown still requires the guard and the original hidden seat.
+        cleanup = name == 'stop'
+        self.check(cleanup=cleanup)
+        log = (self.run if name == 'explorer' else self.out) / (name + '.log')
         log.unlink(missing_ok=True)
         self.cli('exec', '--json', '--wait', '500', '--timeout', '850000', '--', PS, '-NoProfile',
                  '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', self.run / 'seat.ps1',
                  '-Seat', self.seat, '-ParentSession', self.parent, '-Stage', name)
         end = time.monotonic() + (165 if name == 'install' else 45)
-        marker = {'broker': 'READY', 'client': 'host ', 'source': 'source '}.get(name, 'done')
-        while time.monotonic() < end and not self.stop.exists():
+        marker = {'broker': 'READY', 'client': 'host ', 'source': 'source ',
+                  'explorer': 'overlay '}.get(name, 'done')
+        while time.monotonic() < end:
+            if not cleanup:
+                self.running()
             lines = log.read_text() if log.exists() else ''
             require('failure' not in lines, 'Failed ' + name + ' ' + lines[-65:])
             if marker in lines:
@@ -137,9 +170,19 @@ class Session:
         shutil.copyfile(HERE / 'seat.ps1', self.run / 'seat.ps1')
         shutil.copyfile(HERE / 'mouse.ps1', self.run / 'mouse.ps1')
         shutil.copyfile(HERE / 'user.ps1', self.path / 'user.ps1')
-        shutil.copyfile(HERE / 'FolderView.cs', self.path / 'FolderView.cs')
-        for name in ('Clipboard-Files.ps1', 'Clipboard-Files.cs', 'Desktop-Drop.cs', 'Native-Dialogs.cs'):
+        (self.path / 'drag-source').write_text(self.source)
+        for name in ('Clipboard-Files.ps1', 'Clipboard-Files.cs', 'Native-Dialogs.cs'):
             shutil.copyfile(ROOT / 'outputs' / name, self.path / name)
+        if self.source == 'explorer':
+            # The dialog keeps its original Batch. Only the Explorer-side host
+            # needs a different logon for wsl.exe. Desktop-Drop.cs is unchanged.
+            shutil.copyfile(self.path / 'Clipboard-Files.ps1', self.run / 'Clipboard-Files.ps1')
+            batch = (self.path / 'Clipboard-Files.cs').read_text(encoding='utf-8-sig')
+            (self.run / 'Clipboard-Files.cs').write_text(explorer_batch(batch), encoding='utf-8')
+            shutil.copyfile(ROOT / 'outputs/Desktop-Drop.cs', self.run / 'Desktop-Drop.cs')
+        else:
+            shutil.copyfile(HERE / 'FolderView.cs', self.path / 'FolderView.cs')
+            shutil.copyfile(ROOT / 'outputs/Desktop-Drop.cs', self.path / 'Desktop-Drop.cs')
         files = [HERE / 'guest.py', HERE / 'desktop-gateway.py']
         files += [ROOT / 'work/linux' / ('claude-' + name) for name in
                   ('native-dialogs', 'desktop-drop', 'clipboard-files', 'clipboard-target')]
@@ -177,7 +220,7 @@ class Session:
         self.prepare()
         self.lease.start()
         self.guard_requested = True
-        threading.Thread(target=self.monitor, daemon=True).start()
+        self.watcher.start()
         for _ in range(120):
             phase = self.phases()
             require(not any(p.startswith('error') for p in phase), 'Guard refused ' + str(phase))
@@ -212,6 +255,7 @@ class Session:
 
     def connected(self):
         for _ in range(75):
+            self.running()
             lines = (self.out / 'broker.log').read_text().splitlines()
             require(not any(line.startswith('failure') for line in lines), 'Broker exited')
             if 'MODELS' in lines and (not self.send or 'CONNECTED' in lines):
@@ -236,6 +280,12 @@ class Session:
         try:
             if self.seat:
                 (self.path / 'end').touch()
+            # All upstream calls have finished. Don't race a new status query
+            # against shutdown of the test VM in the shared Windows WSL service.
+            self.done.set()
+            if self.watcher.is_alive():
+                self.watcher.join()
+            if self.seat:
                 self.stage('stop')
         finally:
             try:
@@ -244,9 +294,8 @@ class Session:
                         if 'ANODE_LEASE_TOKEN' in self.env:
                             self.cli('lease', 'release')
                     finally:
-                        self.cli('quit')
+                        self.cli('quit', timeout=90)
             finally:
-                self.done.set()
                 self.lease.release()
                 self.stop.touch()
                 for _ in range(65):
@@ -258,12 +307,12 @@ class Session:
                     raise RuntimeError('Check RDP and firewall restoration')
 
 
-def run(provision=False, send=False, progress=print):
+def run(provision=False, send=False, progress=print, *, source='explorer'):
     import importlib.util
     spec = importlib.util.spec_from_file_location('exercise', HERE / 'exercise.py')
     ui = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ui)
-    session = Session(provision, send)
+    session = Session(provision, send, source=source)
     try:
         session.start()
         if provision:
@@ -275,7 +324,9 @@ def run(provision=False, send=False, progress=print):
         ui.upload(session, digest)
         progress('Windows 原生文件选择、传输哈希及附件缩略图')
         ui.drag(session, digest)
-        progress('同账户 Windows Shell 文件夹视图跨窗口 OLE 拖放、传输哈希及两张附件缩略图')
+        label = '完整 Windows 文件资源管理器 (explorer.exe)' if source == 'explorer' else 'Windows Shell 文件夹视图'
+        progress(label + ' 跨窗口 OLE 拖放、传输哈希及两张附件缩略图')
+        session.running()
         require(BG['verified']() == session.expected, 'Egress changed')
     finally:
         if session.run.exists():
@@ -287,9 +338,11 @@ if __name__ == '__main__':
     parser.add_argument('--configure-gateway', action='store_true', help='Store the test key via DPAPI')
     parser.add_argument('--provision', action='store_true', help='Import the offline VM once')
     parser.add_argument('--send', action='store_true')
+    parser.add_argument('--source', choices=('explorer', 'folder-view'), default='explorer',
+                        help='Drag from full Explorer (default) or the embedded Shell view')
     args = parser.parse_args()
     if args.configure_gateway:
         BG['GATEWAY']['credentials'](configure=True)
     else:
-        run(args.provision, args.send)
+        run(args.provision, args.send, source=args.source)
         print('测试已完成，守护任务已恢复系统设置。')

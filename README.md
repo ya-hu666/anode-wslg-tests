@@ -13,12 +13,16 @@ $env:CLAUDE_WSL_ROOT = 'D:\src\claude-wsl'
 python -Bu harness/runner.py
 ```
 
+默认从隐藏子会话中的**完整 Windows 文件资源管理器**拖动文件。可用 `python -Bu harness/runner.py --source folder-view` 单独回归原来的 `IExplorerBrowser` 文件夹视图。两条路径独立验证，任一失败都会停止，不会自动改用另一条路径或日常桌面。已安装守护任务的机器无需重新授权。
+
 默认只读取真实模型列表。客户端可能提示连接失败，因为默认阻止推理。加 `--send` 最多允许一次内置连接探测，最多生成一个 token，可能计费。两种模式都不提交聊天或将图片发给网关。
 
 1. 先核对日常 Linux 隔离工作区的固定出口、探测结果和内核租约。运行期间持续检查，失败停止，禁止直连。
 2. 临时阻断外部 TCP 和 UDP 3389，启用 RDP、测试账户和隐藏子会话。测试 WSL 使用 `networkingMode=none`，只收模型数据和临时凭据。网关请求经日常 Linux 隔离工作区发出。
-3. 用 Ctrl+U 打开真实 Claude 的 Windows 原生文件选择器，通过 UI Automation 选取合成 PNG。随后在另一个测试账户窗口中拖动第二张 PNG。Windows Shell 负责生成 OLE 数据对象。
-4. 检查正式拖放窗口命中、Linux 收到的两个 SHA-256 和 Claude 输入框内两张缩略图。移除草稿与样本，关闭测试发行版和子会话，禁用账户并恢复防火墙、RDP。
+3. 用 Ctrl+U 打开真实 Claude 的 Windows 原生文件选择器，通过 UI Automation 选取合成 PNG。再从新开的 `explorer.exe` 窗口拖出第二张 PNG，松开在 WSLg Claude 窗口上。Windows Shell 负责生成 OLE 数据对象。
+4. 核对来源和覆盖窗口的身份、松开时的窗口命中、Linux 收到的两个文件的 SHA-256 和 Claude 输入框内两张缩略图。移除草稿与样本，关闭测试发行版和子会话，禁用账户并恢复防火墙、RDP。
+
+用 `python -B harness/test_safety.py` 运行离线检查。它不会启动守护任务、操作桌面或连接网关。
 
 ## 首次安装
 

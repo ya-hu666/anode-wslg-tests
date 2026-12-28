@@ -34,7 +34,11 @@ function Assert-Guest {
 function Get-Renderer {
     $client=@(Get-CimInstance Win32_Process -Filter "Name='msrdc.exe'" |
         Where-Object { $_.SessionId -eq $Seat -and $_.CommandLine -match 'wslg\.rdp' })
-    if ($client.Count -eq 1) { return $client[0].ProcessId }
+    if ($client.Count -eq 1) {
+        $owner=Invoke-CimMethod -InputObject $client[0] -MethodName GetOwnerSid
+        if($owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value){throw 'Wrong renderer owner'}
+        return $client[0].ProcessId
+    }
 }
 function Start-Broker {
     $proc=[Diagnostics.Process]::new()
@@ -108,14 +112,20 @@ try {
         }
         'client' {
             if(Test-Path -LiteralPath $samples){throw 'Existing sample folder'}
-            Copy-Item -LiteralPath "$PSScriptRoot\$prefix" -Destination $samples -Recurse
+            $source=[IO.File]::ReadAllText("$PSScriptRoot\drag-source")
+            if($source -cnotin 'explorer','folder-view'){throw 'Wrong drag source'}
+            $embedded=$source -eq 'folder-view'
+            [void][IO.Directory]::CreateDirectory($samples)
+            Copy-Item -LiteralPath "$PSScriptRoot\$prefix\$($prefix)open.png" -Destination $samples
+            if($embedded){Copy-Item -LiteralPath "$PSScriptRoot\$prefix\$($prefix)drop.png" -Destination $samples}
             . "$PSScriptRoot\Clipboard-Files.ps1"
-            Initialize-FileHost -DesktopDrop -NativeDialogs
+            Initialize-FileHost -DesktopDrop:$embedded -NativeDialogs
             if((Get-Renderer) -ne [int][IO.File]::ReadAllText("$PSScriptRoot\renderer")){throw 'Renderer changed'}
-            $drop=[ClaudeFilePaste.DesktopDrop]::new('127.0.0.1')
+            $drop=$null
+            if($embedded){$drop=[ClaudeFilePaste.DesktopDrop]::new('127.0.0.1')}
             Note "host $PID"
             try { Note ("client exit "+[ClaudeFilePaste.NativeDialogs]::Run('127.0.0.1')) }
-            finally {$drop.Dispose()}
+            finally {if($drop){$drop.Dispose()}}
         }
         'samples' {
             $data=& $wsl -d Claude-WSL -u root --cd / --exec $bridge samples $prefix

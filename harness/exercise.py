@@ -38,7 +38,7 @@ def focus(s, win):
     for _ in range(5):
         for w in windows(s):
             if w['foreground'] and w['windowId'] == win['windowId'] and w['pid'] == win['pid']:
-                return
+                return w
         time.sleep(.25)
     raise RuntimeError('Unexpected focus for ' + win['className'])
 
@@ -110,9 +110,10 @@ def upload(s, digest):
 
 def evidence(s, digest, suffixes):
     files = json.loads(s.stage('samples').splitlines()[0])
-    for suffix in suffixes:
-        name = s.prefix + suffix + '.png'
-        require(files.get(name) == digest(s.path / s.prefix / name), 'Wrong transfer ' + suffix)
+    expected = {s.prefix + suffix + '.png' for suffix in suffixes}
+    require(set(files) == expected, 'Missing or unexpected Linux sample after ' + suffixes[-1])
+    for name in expected:
+        require(files[name] == digest(s.path / s.prefix / name), 'Wrong transfer hash')
     require(set(thumbnails(s)) == set(suffixes), 'Attachment thumbnail missing')
 
 
@@ -152,31 +153,65 @@ def clear(s):
     require(not thumbnails(s), 'Draft cleanup failed')
 
 
-def drag(s, digest):
-    w = client(s)
+def explorer_source(s):
+    # Explorer may delegate opening to another process. Use the new Shell
+    # window, never the PID returned by Start-Process or an existing tab.
+    existing = {w['windowId'] for w in windows(s)}
+    overlay = re.fullmatch(r'overlay ([1-9]\d*)', s.stage('explorer'))
+    require(overlay, 'Missing Explorer drop host')
+    for _ in range(25):
+        found = [w for w in windows(s) if w['className'] == 'CabinetWClass'
+                 and s.prefix in w['title'] and w['windowId'] not in existing]
+        require(len(found) < 2, 'Ambiguous Explorer window')
+        if found and found[0]['enabled']:
+            src = found[0]
+            act(s, 'window', src['windowId'], 'restore')
+            act(s, 'window', src['windowId'], 'move', '--x', 15, '--y', 60,
+                '--width', 850, '--height', 680)
+            return src, int(overlay[1])
+        time.sleep(.4)
+    raise RuntimeError('Missing Explorer window for this test')
+
+
+def folder_source(s):
     pid = int(re.search(r'source (\d+)', s.stage('source'))[1])
     src = window(s, pid, 'WindowsForms10.Window', s.prefix)
     for console in windows(s):
         if console['pid'] == pid and console['className'] == 'ConsoleWindowClass' and not console['minimized']:
             act(s, 'window', console['windowId'], 'minimize')
+    return src, s.host
+
+
+def drag(s, digest):
+    w = client(s)
+    src, overlay = explorer_source(s) if s.source == 'explorer' else folder_source(s)
     act(s, 'window', src['windowId'], 'focus')
-    focus(s, src)
+    src = focus(s, src)
     snapshot = json.loads(s.cli('inspect', src['windowId'], '--json'))
     item = s.prefix + 'drop'
     matches = [e['bounds'] for e in snapshot['elements'] if e['role'] == 'ListItem'
-               and not e['offscreen'] and e['name'] in (item, item + '.png')]
+               and e['enabled'] and not e['offscreen'] and e['name'] in (item, item + '.png')]
     require(len(matches) == 1, 'Expected one Shell sample')
     box = matches[0]
     x = box['x'] + min(51, box['width'] // 2)
     y = box['y'] + box['height'] // 2
-    require(18 < x < 738 and 135 < y < 620, 'Sample outside folder view')
+    bounds = src['bounds']
+    require(0 <= bounds['x'] < x < bounds['x'] + bounds['width'] < 1080
+            and 0 <= bounds['y'] < y < bounds['y'] + bounds['height'] <= 900,
+            'Sample outside folder view or target obstructed')
     focus(s, src)
     shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-    result = json.loads(s.cli('exec', '--json', '--wait', 8000, '--timeout', 15000, '--',
+    result = json.loads(s.cli('exec', '--json', '--wait', 10000, '--timeout', 15000, '--',
                               shell, '-NoProfile', '-NonInteractive', '-File',
-                              s.run / 'mouse.ps1', s.seat, s.parent, pid, s.renderer, x, y))
-    require(result['session'] == s.seat and result['exitCode'] == 0
-            and str(s.host) in result['stdout'].splitlines(), 'Drag did not reach production overlay')
+                              s.run / 'mouse.ps1', s.seat, s.parent, src['pid'], s.renderer, x, y,
+                              overlay, s.source))
+    require(result['session'] == s.seat, 'Mouse job outside seat')
+    if result.get('exitCode') is None:
+        # Collect this job once without replaying the gesture on a slow seat.
+        s.check()
+        result = json.loads(s.cli('job', result['jobId'], '--json', '--wait', 10000))
+    require(result['session'] == s.seat and result.get('exitCode') == 0
+            and result['stdout'].strip() == str(overlay), 'Drag did not reach production overlay')
     time.sleep(2)
     act(s, 'window', src['windowId'], 'close')
     act(s, 'window', w['windowId'], 'focus')

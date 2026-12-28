@@ -14,7 +14,6 @@ TASK = 'AnodeWslgTests-Guard'
 class Lease:
     def __init__(self, run):
         self.tag = run.name
-        self.request = f'{self.tag}-{os.getpid()}-{int(time.time())}'
 
     def start(self):
         import msvcrt
@@ -23,6 +22,9 @@ class Lease:
             raise RuntimeError('Wrong account binding')
         self.lock = (Path(os.environ['LOCALAPPDATA']) / 'Claude-WSL-Anode/guard.lock').open('a+b')
         msvcrt.locking(self.lock.fileno(), msvcrt.LK_NBLCK, 1)
+        # WSL startup and model discovery can outlast the guard's 45 s window.
+        # Timestamp the actual request without extending its validity.
+        self.request = f'{self.tag}-{os.getpid()}-{int(time.time())}'
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, KEY) as key:
             winreg.SetValueEx(key, 'Request', 0, winreg.REG_SZ, self.request)
         try:
