@@ -1,0 +1,15 @@
+__pycache__/
+.venv/
+*.pyc
+*.log
+*.xml
+*.sid
+*.vhd*
+*.tar
+*.zip
+*.exe
+*.png
+.env*
+identity.json
+payload/
+runtime/

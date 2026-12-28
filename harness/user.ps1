@@ -1,0 +1,144 @@
+# Runs as the test user inside Anode. Never target a distro by name alone.
+param([int]$Seat, [ValidateSet('install','boot','broker','client','source','samples','stop')][string]$Stage)
+$ErrorActionPreference='Stop'
+$env:WSL_UTF8='1'
+$acct='CWDesktopTest'
+$root="C:\Users\$acct"
+$dest=Join-Path $root 'AppData\Local\Claude-WSL-Test-Distro'
+$wsl="$env:SystemRoot\System32\wsl.exe"
+$bridge='/usr/local/sbin/claude-workspace'
+$out=Join-Path $PSScriptRoot 'out'
+$cfg=Join-Path $root '.wslconfig'
+$settings="[wsl2]`nnetworkingMode=none`nguiApplications=true`ndnsTunneling=false`nautoProxy=false`nvmIdleTimeout=8000`nmemory=3GB`nprocessors=3`nswap=0`n"
+
+function Note([string]$text) {
+    [IO.File]::AppendAllText("$out\$Stage.log",$text+[Environment]::NewLine)
+}
+function Assert-Profile {
+    $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+    if($id.Name.Split('\')[-1] -ne $acct -or $id.User.Value -ne [IO.File]::ReadAllText("$PSScriptRoot\sid.txt") -or
+       [Security.Principal.WindowsPrincipal]::new($id).IsInRole('Administrators') -or
+       $Seat -le 0 -or (Get-Process -Id $PID).SessionId -ne $Seat -or
+       [Environment]::GetFolderPath('UserProfile') -ne $root -or $env:USERPROFILE -ne $root) {
+        throw 'Unexpected identity'
+    }
+}
+function Assert-Guest {
+    Assert-Profile
+    $reg=@(Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss\*' -ErrorAction SilentlyContinue |
+        Where-Object DistributionName -eq 'Claude-WSL')
+    if($reg.Count -ne 1 -or $reg[0].BasePath.Replace('\\?\','') -ne $dest -or $reg[0].Version -ne 2 -or
+       [IO.File]::ReadAllText($cfg) -cne $settings -or
+       (Get-Item -LiteralPath $dest).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Wrong distribution'}
+}
+function Get-Renderer {
+    $client=@(Get-CimInstance Win32_Process -Filter "Name='msrdc.exe'" |
+        Where-Object { $_.SessionId -eq $Seat -and $_.CommandLine -match 'wslg\.rdp' })
+    if ($client.Count -eq 1) { return $client[0].ProcessId }
+}
+function Start-Broker {
+    $proc=[Diagnostics.Process]::new()
+    $si=$proc.StartInfo
+    $si.FileName=$wsl
+    # Keep the first WSL process alive until the end of the test. Closing it
+    # while RAIL negotiates the monitor can leave Xwayland at 640x480.
+    $si.Arguments='-d Claude-WSL -u root --cd / --exec /usr/bin/python3 -IB -c "import sys,base64;exec(base64.b64decode(sys.stdin.buffer.readline().strip().lstrip(bytes([239,187,191]))))"'
+    $si.UseShellExecute=$false
+    $si.CreateNoWindow=$true
+    $si.RedirectStandardInput=$true
+    $si.RedirectStandardOutput=$true
+    [void]$proc.Start()
+    try {
+        $proc.StandardInput.WriteLine([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PSScriptRoot\install.py")))
+        $proc.StandardInput.WriteLine([IO.File]::ReadAllText("$PSScriptRoot\models.json"))
+        $pending=$proc.StandardOutput.ReadLineAsync()
+        $end=[datetime]::UtcNow.AddMinutes(14)
+        while([datetime]::UtcNow -lt $end -and !(Test-Path -LiteralPath "$PSScriptRoot\end")) {
+            if (!$pending.Wait(200)) {continue}
+            $line=$pending.Result
+            if($line -in 'CW_OFFLINE','READY','MODELS','CONNECTED') {Note $line}
+            elseif($line -match '^PROBE ([a-zA-Z0-9+/=]{1,2048})$'){
+                Note $line
+                $limit=[datetime]::UtcNow.AddSeconds(32)
+                while(!(Test-Path -LiteralPath "$PSScriptRoot\answer")){
+                    if([datetime]::UtcNow -gt $limit){throw 'Gateway timeout'}
+                    Start-Sleep -Milliseconds 100
+                }
+                $proc.StandardInput.WriteLine([IO.File]::ReadAllText("$PSScriptRoot\answer"))
+            } else {throw 'Broker exited'}
+            $pending=$proc.StandardOutput.ReadLineAsync()
+        }
+    } finally {
+        if(!$proc.HasExited){$proc.StandardInput.WriteLine('stop'); $proc.StandardInput.Close(); [void]$proc.WaitForExit(3000)}
+        $proc.Dispose()
+    }
+}
+try {
+    Assert-Profile
+    if($Stage -eq 'install') {
+        if(!(Test-Path -LiteralPath $cfg)){[IO.File]::WriteAllText($cfg,$settings)}
+        if([IO.File]::ReadAllText($cfg) -cne $settings -or (Test-Path -LiteralPath $dest) -or
+           (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss\*' -ErrorAction SilentlyContinue |
+             Where-Object DistributionName -eq 'Claude-WSL')) { throw 'Already installed or conflicting profile' }
+        $image=Join-Path $PSScriptRoot 'guest.tar'
+        if((Get-FileHash -LiteralPath $image).Hash -ne [IO.File]::ReadAllText("$PSScriptRoot\image.sha256")){throw 'Changed image'}
+        & $wsl --import Claude-WSL $dest $image --version 2 | Out-Null
+        if ($LASTEXITCODE -ne 0) {throw 'Import failed'}
+    }
+    Assert-Guest
+    $prefix=[IO.File]::ReadAllText("$PSScriptRoot\prefix")
+    if ($prefix -cnotmatch '^cw[a-f0-9]{12}$') {throw 'Unsafe sample'}
+    $samples="$root\AppData\Local\$prefix"
+    switch($Stage) {
+        'boot' {
+            for($i=0;$i -lt 20;$i++){
+                $renderer=Get-Renderer
+                if($renderer){break}
+                Start-Sleep -Milliseconds 300
+            }
+            if(!$renderer){throw 'WSLg is not in the Anode session'}
+            Note "renderer $renderer"
+        }
+        'broker' { Start-Broker }
+        'source' {
+            Add-Type -Path "$PSScriptRoot\FolderView.cs" -ReferencedAssemblies System.Windows.Forms,System.Drawing
+            $form=[FolderView]::new($prefix,$samples)
+            Note "source $PID"
+            [Windows.Forms.Application]::Run($form)
+        }
+        'client' {
+            if(Test-Path -LiteralPath $samples){throw 'Existing sample folder'}
+            Copy-Item -LiteralPath "$PSScriptRoot\$prefix" -Destination $samples -Recurse
+            . "$PSScriptRoot\Clipboard-Files.ps1"
+            Initialize-FileHost -DesktopDrop -NativeDialogs
+            if((Get-Renderer) -ne [int][IO.File]::ReadAllText("$PSScriptRoot\renderer")){throw 'Renderer changed'}
+            $drop=[ClaudeFilePaste.DesktopDrop]::new('127.0.0.1')
+            Note "host $PID"
+            try { Note ("client exit "+[ClaudeFilePaste.NativeDialogs]::Run('127.0.0.1')) }
+            finally {$drop.Dispose()}
+        }
+        'samples' {
+            $data=& $wsl -d Claude-WSL -u root --cd / --exec $bridge samples $prefix
+            if($LASTEXITCODE -ne 0){throw 'No transfer evidence'}
+            Note $data
+        }
+        'stop' {
+            if(Test-Path -LiteralPath $samples){
+                foreach($suffix in 'open','drop'){
+                    Remove-Item -LiteralPath "$samples\$prefix$suffix.png" -ErrorAction SilentlyContinue
+                }
+                [IO.Directory]::Delete($samples)
+            }
+            $running=@(& $wsl --list --running --quiet)
+            if($running -contains 'Claude-WSL'){
+                & $wsl -d Claude-WSL -u root --cd / --exec $bridge cleanup $prefix | Out-Null
+                & $wsl --terminate Claude-WSL | Out-Null
+                if($LASTEXITCODE -ne 0){throw 'Stop failed'}
+            }
+        }
+    }
+    Note 'done'
+} catch {
+    Note ("failure line "+$_.InvocationInfo.ScriptLineNumber+" "+$_.Exception.GetType().Name)
+    exit 1
+}
