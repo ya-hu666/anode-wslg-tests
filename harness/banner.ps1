@@ -23,7 +23,7 @@ while([datetime]::UtcNow -lt $until -and !(Test-Path "$PSScriptRoot\input\end"))
           [IO.File]::WriteAllText("$PSScriptRoot\shell-visible",'ok')
         }
         foreach($item in $window.FindAll($scope::Subtree,$desktop)){
-          if($item.Current.Name.Contains($tag)){[IO.File]::WriteAllText("$PSScriptRoot\tag-visible",'ok')}
+          if($item.Current.Name.Contains($message)){[IO.File]::WriteAllText("$PSScriptRoot\tag-visible",'ok')}
           if(!$item.Current.Name.Contains($message) -or $item.Current.IsOffscreen){continue}
           $r=$item.Current.BoundingRectangle
           $x=[int]($r.X+$r.Width/2)

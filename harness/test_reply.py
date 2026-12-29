@@ -92,6 +92,20 @@ class TextReply(unittest.TestCase):
                 reply.ReplySession.check_notification(session, {}, {})
             session.cli.assert_not_called()
 
+    def test_tray_exercise_is_local_only(self):
+        for live, center in ((True, False), (False, True)):
+            with self.assertRaisesRegex(RuntimeError, 'local fixture'):
+                reply.ReplySession(live=live, center=center, menu=True)
+
+    def test_missing_menu_does_not_click_or_force_focus(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(reply.ui, 'focus') as focus, \
+                patch.object(reply, 'wait_for', side_effect=[None, TimeoutError()]):
+            session = Mock(path=Path(tmp))
+            with self.assertRaises(TimeoutError):
+                reply.ReplySession.check_menu(session, 'folder', 'client')
+            session.cli.assert_not_called()
+            focus.assert_called_once_with(session, 'folder')
+
 
 if __name__ == '__main__':
     unittest.main()
