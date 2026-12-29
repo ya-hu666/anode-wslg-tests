@@ -173,6 +173,43 @@ def explorer_source(s):
     raise RuntimeError('Missing Explorer window for this test')
 
 
+def focus_explorer(s, source, *, minimize=None):
+    """Hand off once, then observe. Never replay the action that started a turn."""
+    require(s.source == 'explorer', 'Expected full Explorer')
+
+    def snapshot():
+        items = windows(s)
+        folders = [w for w in items if w['className'] == 'CabinetWClass' and s.prefix in w['title']]
+        require(len(folders) == 1 and folders[0]['windowId'] == source['windowId']
+                and folders[0]['pid'] == source['pid'] and folders[0]['enabled']
+                and not folders[0]['minimized'], 'Explorer identity or state changed')
+        if minimize is None:
+            return folders[0], True
+        # The conversation can change the title. Bind to the previously verified
+        # Claude window and renderer, not whichever RAIL window is foreground now.
+        matches = [w for w in items if w['windowId'] == minimize['windowId']
+                   and w['pid'] == minimize['pid'] == s.renderer and w['className'] == 'RAIL_WINDOW']
+        require(len(matches) == 1 and matches[0]['enabled'], 'Claude window changed')
+        return folders[0], matches[0]['minimized']
+
+    folder, ready = snapshot()
+    if not ready:
+        act(s, 'window', minimize['windowId'], 'minimize')
+        folder, ready = snapshot()
+    if not folder['foreground']:
+        act(s, 'window', folder['windowId'], 'focus')
+    # RAIL can briefly reclaim focus after Enter. A single foreground frame
+    # is insufficient for a notification test or the start of an OLE drag.
+    consecutive = 0
+    for _ in range(24):
+        folder, ready = snapshot()
+        consecutive = consecutive + 1 if ready and folder['foreground'] else 0
+        if consecutive == 3:
+            return folder
+        time.sleep(.25)
+    raise RuntimeError('Explorer did not retain foreground in hidden session')
+
+
 def folder_source(s):
     pid = int(re.search(r'source (\d+)', s.stage('source'))[1])
     src = window(s, pid, 'WindowsForms10.Window', s.prefix)
@@ -185,8 +222,11 @@ def folder_source(s):
 def drag(s, digest):
     w = client(s)
     src, overlay = explorer_source(s) if s.source == 'explorer' else folder_source(s)
-    act(s, 'window', src['windowId'], 'focus')
-    src = focus(s, src)
+    if s.source == 'explorer':
+        src = focus_explorer(s, src)
+    else:
+        act(s, 'window', src['windowId'], 'focus')
+        src = focus(s, src)
     snapshot = json.loads(s.cli('inspect', src['windowId'], '--json'))
     item = s.prefix + 'drop'
     matches = [e['bounds'] for e in snapshot['elements'] if e['role'] == 'ListItem'

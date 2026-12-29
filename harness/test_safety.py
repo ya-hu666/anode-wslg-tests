@@ -75,6 +75,38 @@ class Safety(unittest.TestCase):
                 exercise.drag(session, Mock())
             folder.assert_not_called()
 
+    def test_shell_handoff_waits_out_focus_theft_without_replaying_input(self):
+        seat = SimpleNamespace(source='explorer', prefix='cw123456abcdef', renderer=91)
+        folder = dict(windowId='folder', pid=79, className='CabinetWClass', title=seat.prefix,
+                      foreground=False, enabled=True, minimized=False)
+        app = dict(windowId='app', pid=91, className='RAIL_WINDOW', enabled=True, minimized=False)
+        frames = [[folder, app]] + [[{**folder, 'foreground': focused}, {**app, 'minimized': True}]
+                                    for focused in (False, True, False, True, True, True)]
+        with patch.object(exercise, 'windows', side_effect=frames) as read, \
+                patch.object(exercise, 'act') as act, patch.object(exercise.time, 'sleep'):
+            result = exercise.focus_explorer(seat, folder, minimize=app)
+        self.assertEqual(read.call_count, len(frames))
+        self.assertTrue(result['foreground'])
+        self.assertEqual([c.args[1:] for c in act.call_args_list],
+                         [('window', 'app', 'minimize'), ('window', 'folder', 'focus')])
+
+    def test_shell_handoff_stops_on_replacement_or_unconfirmed_minimize(self):
+        seat = SimpleNamespace(source='explorer', prefix='cw123456abcdef', renderer=91)
+        folder = dict(windowId='folder', pid=79, className='CabinetWClass', title=seat.prefix,
+                      foreground=True, enabled=True, minimized=False)
+        app = dict(windowId='app', pid=91, className='RAIL_WINDOW', enabled=True, minimized=False)
+        for frame in ([{**folder, 'pid': 80}, app], [folder, folder, app],
+                      [folder, {**app, 'windowId': 'other'}], [folder, {**app, 'pid': 92}]):
+            with patch.object(exercise, 'windows', return_value=frame), patch.object(exercise, 'act') as act:
+                with self.assertRaises(RuntimeError):
+                    exercise.focus_explorer(seat, folder, minimize=app)
+                act.assert_not_called()
+        with patch.object(exercise, 'windows', return_value=[folder, app]), \
+                patch.object(exercise, 'act') as act, patch.object(exercise.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'retain foreground'):
+                exercise.focus_explorer(seat, folder, minimize=app)
+            act.assert_called_once_with(seat, 'window', 'app', 'minimize')
+
     def test_explorer_binds_only_one_known_launch(self):
         call = '    peer.Start();'
         code = runner.explorer_batch(call)
@@ -98,7 +130,8 @@ class Safety(unittest.TestCase):
     def test_slow_seat_collects_one_drag_without_replaying(self):
         s = SimpleNamespace(source='explorer', prefix='cw123456abcdef', seat=2, parent=1,
                             renderer=91, run=Path('run'), cli=Mock(), check=Mock())
-        folder = dict(windowId='folder', pid=79, bounds=dict(x=15, y=60, width=850, height=680))
+        folder = dict(windowId='folder', pid=79, bounds=dict(x=15, y=60, width=850, height=680),
+                      className='CabinetWClass', title=s.prefix, foreground=True, enabled=True, minimized=False)
         item = dict(role='ListItem', name=s.prefix + 'drop.png', enabled=True, offscreen=False,
                     bounds=dict(x=300, y=200, width=100, height=130))
         s.cli.side_effect = [json.dumps(dict(elements=[item])),
@@ -106,6 +139,7 @@ class Safety(unittest.TestCase):
                              json.dumps(dict(session=2, jobId='original', exitCode=0, stdout='81\n'))]
         with patch.object(exercise, 'client', return_value={'windowId': 'client'}), \
                 patch.object(exercise, 'explorer_source', return_value=(folder, 81)), \
+                patch.object(exercise, 'windows', return_value=[folder]), \
                 patch.object(exercise, 'focus', return_value=folder), patch.object(exercise, 'act'), \
                 patch.object(exercise, 'clear'), patch.object(exercise, 'evidence') as evidence, \
                 patch.object(exercise.time, 'sleep'):
