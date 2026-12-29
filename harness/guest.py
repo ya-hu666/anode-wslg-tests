@@ -31,13 +31,17 @@ def install(bundle):
     for name in ('desktop-gateway.py', 'claude-native-dialogs', 'claude-desktop-drop',
                  'claude-clipboard-target', 'claude-clipboard-files'):
         paths[name] = LIB / name
+    STATE.mkdir(exist_ok=True)
+    if 'preview-notify.py' in bundle:
+        for name in ('preview-notify.py', 'preview-attention.py', 'preview-ime.py'):
+            paths[name] = LIB / name
+        paths['daemon'] = STATE / 'at-spi2-registryd'
     for name, target in paths.items():
         tmp = target.with_suffix('.new')
         with tmp.open('xb') as stream:
             stream.write(base64.b64decode(bundle[name], validate=True))
         tmp.chmod(0o755)
         tmp.replace(target)
-    STATE.mkdir(exist_ok=True)
     (STATE / 'netns-id').write_text(os.readlink('/proc/self/ns/net'))
     print('CW_OFFLINE', flush=True)
 
@@ -96,8 +100,19 @@ def broker():
             raise TimeoutError()
         return response[0]
 
+    delivered = threading.Event()
+
+    def forward_turn(index):
+        if not reply.is_set():
+            raise ValueError('No successful probe')
+        print('TURN ' + str(index), flush=True)
+        if not delivered.wait(50):
+            raise TimeoutError()
+        return response[1]
+
+    chat = gateway['TextTurn'](settings['prompt'], forward_turn) if settings.get('prompt') else None
     body = json.dumps(settings['models']).encode()
-    with gateway['catalog'](body, marker, auth, relay=relay) as (url, token, seen, sent):
+    with gateway['catalog'](body, marker, auth, chat=chat, relay=relay) as (url, token, seen, sent):
         with gateway['profile'](url, token):
             print('READY', flush=True)
 
@@ -106,21 +121,27 @@ def broker():
                     print('MODELS', flush=True)
                 if auth and sent.wait(55):
                     print('CONNECTED', flush=True)
+                    if chat and chat.done.wait(200):
+                        print('DELIVERED', flush=True)
             threading.Thread(target=observe, daemon=True).start()
             while True:
                 value = line()
                 if value == b'stop':
                     break
-                if reply.is_set() or not auth:
+                if not auth or delivered.is_set() or (reply.is_set() and not chat):
                     raise ValueError('Unexpected response')
                 response.append(json.loads(base64.b64decode(value, validate=True)))
-                reply.set()
+                (delivered if reply.is_set() else reply).set()
 
 
 def launch(args):
     if args[:2] != ['run', '127.0.0.1']:
         raise ValueError('Unexpected invocation')
-    if args[2:] == ['/usr/bin/env', 'CLAUDE_NATIVE_DIALOGS=1', '/usr/local/bin/claude-desktop']:
+    native = ['/usr/bin/env', 'CLAUDE_NATIVE_DIALOGS=1', '/usr/local/bin/claude-desktop']
+    alerts = native[:2] + ['CLAUDE_DESKTOP_ALERTS=auto', 'CLAUDE_DESKTOP_XIM=1'] + native[2:]
+    if args[2:] in (native, alerts):
+        if args[2:] == alerts:
+            os.environ.update(CLAUDE_DESKTOP_ALERTS='auto', CLAUDE_DESKTOP_XIM='1')
         cmd = ['/usr/bin/dbus-run-session', '--', '/usr/bin/python3', '-I', str(LIB / 'claude-native-dialogs'),
                APP, '--password-store=basic', '--ozone-platform=x11', '--disable-quic',
                '--proxy-server=http://127.0.0.1:3128', '--proxy-bypass-list=localhost;127.0.0.1;[::1]']

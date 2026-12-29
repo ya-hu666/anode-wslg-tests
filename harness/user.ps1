@@ -54,13 +54,28 @@ function Start-Broker {
     [void]$proc.Start()
     try {
         $proc.StandardInput.WriteLine([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PSScriptRoot\install.py")))
+        if (Test-Path -LiteralPath "$PSScriptRoot\code.bin") {
+            $proc.StandardInput.Flush()
+            $file=[IO.File]::OpenRead("$PSScriptRoot\code.bin")
+            try { $file.CopyTo($proc.StandardInput.BaseStream) } finally { $file.Dispose() }
+            $proc.StandardInput.BaseStream.Flush()
+        }
         $proc.StandardInput.WriteLine([IO.File]::ReadAllText("$PSScriptRoot\models.json"))
         $pending=$proc.StandardOutput.ReadLineAsync()
         $end=[datetime]::UtcNow.AddMinutes(14)
         while([datetime]::UtcNow -lt $end -and !(Test-Path -LiteralPath "$PSScriptRoot\end")) {
             if (!$pending.Wait(200)) {continue}
             $line=$pending.Result
-            if($line -in 'CW_OFFLINE','READY','MODELS','CONNECTED') {Note $line}
+            if($line -in 'CW_OFFLINE','CODE_READY','READY','MODELS','CONNECTED','DELIVERED') {Note $line}
+            elseif($line -cmatch '^TURN [0-9]{1,6}$' -and (Test-Path "$PSScriptRoot\code.bin")){
+                Note $line
+                $limit=[datetime]::UtcNow.AddSeconds(48)
+                while(!(Test-Path -LiteralPath "$PSScriptRoot\response")){
+                    if([datetime]::UtcNow -gt $limit -or (Test-Path "$PSScriptRoot\end")){throw 'No response'}
+                    Start-Sleep -Milliseconds 80
+                }
+                $proc.StandardInput.WriteLine([IO.File]::ReadAllText("$PSScriptRoot\response"))
+            }
             elseif($line -match '^PROBE ([a-zA-Z0-9+/=]{1,2048})$'){
                 Note $line
                 $limit=[datetime]::UtcNow.AddSeconds(32)
@@ -119,13 +134,28 @@ try {
             Copy-Item -LiteralPath "$PSScriptRoot\$prefix\$($prefix)open.png" -Destination $samples
             if($embedded){Copy-Item -LiteralPath "$PSScriptRoot\$prefix\$($prefix)drop.png" -Destination $samples}
             . "$PSScriptRoot\Clipboard-Files.ps1"
-            Initialize-FileHost -DesktopDrop:$embedded -NativeDialogs
+            $chat=Test-Path -LiteralPath "$PSScriptRoot\code.bin"
+            if($chat){
+                if($embedded){throw 'Expected full Explorer'}
+                Initialize-FileHost -DesktopDrop -NativeDialogs -DesktopShell
+            } else {Initialize-FileHost -DesktopDrop:$embedded -NativeDialogs}
             if((Get-Renderer) -ne [int][IO.File]::ReadAllText("$PSScriptRoot\renderer")){throw 'Renderer changed'}
             $drop=$null
             if($embedded){$drop=[ClaudeFilePaste.DesktopDrop]::new('127.0.0.1')}
             Note "host $PID"
-            try { Note ("client exit "+[ClaudeFilePaste.NativeDialogs]::Run('127.0.0.1')) }
-            finally {if($drop){$drop.Dispose()}}
+            $tray=$null
+            try {
+                if($chat){
+                    $env:CLAUDE_DESKTOP_XIM='1'
+                    $tray=[ClaudeFilePaste.PreviewShell]::new($PSScriptRoot,'127.0.0.1',$true)
+                    $notify=[Delegate]::CreateDelegate([Action],$tray,'Notify')
+                    $progress=[Delegate]::CreateDelegate([Action[string]],$tray,'Progress')
+                    Note ("client exit "+[ClaudeFilePaste.NativeDialogs]::Run('127.0.0.1',$notify,$progress))
+                } else { Note ("client exit "+[ClaudeFilePaste.NativeDialogs]::Run('127.0.0.1')) }
+            } finally {
+                if($tray){$tray.Dispose()}
+                if($drop){$drop.Dispose()}
+            }
         }
         'samples' {
             $data=& $wsl -d Claude-WSL -u root --cd / --exec $bridge samples $prefix

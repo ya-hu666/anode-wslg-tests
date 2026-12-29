@@ -208,6 +208,34 @@ class Chat:
         return ''.join('event: %s\ndata: %s\n\n' % (e['type'], json.dumps(e)) for e in events).encode()
 
 
+class TextTurn(Chat):
+    """Identify this run's interactive turn. Only its model index leaves the VM."""
+    def __init__(self, prompt, relay):
+        super().__init__()
+        if not re.fullmatch('test [0-9a-f]{6} reply only ok', prompt):
+            raise ValueError('Invalid synthetic turn')
+        self.prompt = prompt
+        self.relay = relay
+
+    def message(self, raw, body):
+        data = json.loads(raw)
+        messages = data.get('messages')
+        if data.get('stream') is not True or not isinstance(messages, list) or not messages:
+            raise ValueError('Not an interactive turn')
+        last = messages[-1]
+        parts = last.get('content')
+        if isinstance(parts, str):
+            parts = [dict(type='text', text=parts)]
+        # Desktop also requests titles and summaries that quote the prompt.
+        # Require an exact block in the last user turn, never a substring.
+        if (last.get('role') != 'user' or not isinstance(parts, list)
+                or any(p.get('type') != 'text' for p in parts)
+                or sum(p.get('text', '').strip() == self.prompt for p in parts) != 1):
+            raise ValueError('Missing exact text-only turn')
+        models = json.loads(body)['data']
+        return next((i for i, model in enumerate(models) if model['id'] == data.get('model')), 0)
+
+
 @contextmanager
 def profile(url, token, parent=Path('/home/claude/.local/state')):
     """One persistent test profile. Session-specific endpoints never contain the upstream key."""
@@ -326,7 +354,10 @@ def catalog(body, marker, auth=None, *, windows=False, chat=None, relay=None):
             if not chat.attempted.acquire(blocking=False):
                 return self.send_error(409)
             try:
-                reply = request(*auth, message=message, windows=windows)
+                if isinstance(chat, TextTurn):
+                    reply = chat.relay(message)
+                else:
+                    reply = request(*auth, message=message, windows=windows)
                 data = chat.events(reply)
                 if auth[2].encode() in data:
                     return self.send_error(502)
