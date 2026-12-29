@@ -92,7 +92,8 @@ class Session:
         require(digest(EXE) == DIGEST, 'Expected attested Anode v0.11.5')
         require(source in ('explorer', 'folder-view'), 'Unknown drag source')
         self.source = source
-        self.env = dict(os.environ, WSL_UTF8='1')
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith('ANODE_')}
+        self.env['WSL_UTF8'] = '1'
         self.parent = int(BG['ps']('-Command', '(Get-Process -Id $PID).SessionId'))
         self.run = STATE / secrets.token_hex(16)
         self.path = self.run / 'input'
@@ -211,13 +212,23 @@ class Session:
         except Exception:
             self.stop.touch()
 
-    def start(self):
-        require((ROOT / 'outputs/Desktop-Drop.cs').is_file(), 'Set CLAUDE_WSL_ROOT to the trusted project checkout')
+    def verify_workspace(self):
         running = BG['run'](['wsl.exe', '--list', '--quiet', '--running'], timeout=90).replace(b'\0', b'')
         require(b'Claude-WSL' in running.splitlines(), 'Start the isolated workspace first')
         self.expected = BG['verified']()
+
+    def start(self):
+        require((ROOT / 'outputs/Desktop-Drop.cs').is_file(), 'Set CLAUDE_WSL_ROOT to the trusted project checkout')
+        self.verify_workspace()
         self.body = upstream(self.expected)
         self.prepare()
+        self.start_seat()
+        if self.provision:
+            self.stage('install')
+            (STATE / 'payload/guest.tar').unlink()
+        self.boot()
+
+    def start_seat(self):
         self.lease.start()
         self.guard_requested = True
         self.watcher.start()
@@ -239,12 +250,11 @@ class Session:
                  '--width', 1440, '--height', 900, timeout=60)
         self.check()
         self.env['ANODE_AGENT_ID'] = self.prefix
+        self.acquire()
+
+    def acquire(self):
         lease = json.loads(self.cli('lease', 'acquire', '--ttl', 580, '--wait', 5))
         self.env['ANODE_LEASE_TOKEN'] = lease['leaseToken']
-        if self.provision:
-            self.stage('install')
-            (STATE / 'payload/guest.tar').unlink()
-        self.boot()
 
     def boot(self):
         self.stage('broker')
@@ -272,10 +282,17 @@ class Session:
             time.sleep(.6)
         raise TimeoutError('Client did not confirm Gateway')
 
+    def remove_run(self):
+        # Electron caches can exceed MAX_PATH. Delete only this owned run tree.
+        root = self.run.resolve(strict=True)
+        require(root == self.run and root.parent == STATE.resolve(strict=True)
+                and re.fullmatch('[a-f0-9]{32}', root.name), 'Unexpected session path')
+        shutil.rmtree('\\\\?\\' + str(root))
+
     def close(self):
         if not getattr(self, 'guard_requested', False):
             self.stop.touch()
-            shutil.rmtree(self.run)
+            self.remove_run()
             return
         try:
             if self.seat:
@@ -285,7 +302,7 @@ class Session:
             self.done.set()
             if self.watcher.is_alive():
                 self.watcher.join()
-            if self.seat:
+            if self.seat and not getattr(self, 'desktop_only', False):
                 self.stage('stop')
         finally:
             try:
@@ -300,7 +317,7 @@ class Session:
                 self.stop.touch()
                 for _ in range(65):
                     if 'restored' in self.phases():
-                        shutil.rmtree(self.run)
+                        self.remove_run()
                         break
                     time.sleep(.5)
                 else:

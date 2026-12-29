@@ -164,10 +164,11 @@ class Safety(unittest.TestCase):
 
         session.stage = cleanup
         with tempfile.TemporaryDirectory() as tmp:
-            session.run = Path(tmp) / 'run'
+            session.run = Path(tmp).resolve() / ('a' * 32)
             session.path = session.run / 'input'
             session.path.mkdir(parents=True)
-            session.close()
+            with patch.object(runner, 'STATE', Path(tmp)):
+                session.close()
             self.assertFalse(session.run.exists())
         session.lease.release.assert_called_once()
 
@@ -185,6 +186,21 @@ class Safety(unittest.TestCase):
             thumbs.return_value = {'open': ()}
             with self.assertRaisesRegex(RuntimeError, 'thumbnail'):
                 exercise.evidence(session, digest, ['open', 'drop'])
+
+    def test_cleanup_long_private_profile_only(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, 'STATE', Path(tmp).resolve()):
+            s = runner.Session.__new__(runner.Session)
+            s.run = runner.STATE / 'other'
+            s.run.mkdir()
+            with self.assertRaises(RuntimeError):
+                s.remove_run()
+            s.run = runner.STATE / ('f' * 32)
+            deep = Path('\\\\?\\' + str(s.run)) / ('a' * 180) / ('b' * 100)
+            deep.mkdir(parents=True)
+            (deep / 'cache').write_bytes(b'test')
+            s.remove_run()
+            self.assertFalse(s.run.exists())
+            self.assertTrue((runner.STATE / 'other').is_dir())
 
     def test_request_timestamp_is_not_consumed_by_preparation(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(lease, 'DIR', Path(tmp)), \
