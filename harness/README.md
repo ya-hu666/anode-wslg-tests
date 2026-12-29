@@ -6,6 +6,7 @@
 - 原生打开窗口支持中文或英文文件名字段。默认的 `--source explorer` 要求出现新的 `CabinetWClass` 窗口，并通过 UI Automation 找到本轮唯一的拖放样本。脚本在子会话中核对实际窗口进程的路径、所有者和命中位置，按住鼠标跨窗口拖动，检查松开时命中正式覆盖窗口。
 - `--source folder-view` 用 Windows Shell 的 [IExplorerBrowser](https://learn.microsoft.com/windows/win32/api/shobjidl_core/nn-shobjidl_core-iexplorerbrowser) 在测试账户内显示原生文件夹视图，供单独对照。两种模式都要通过 Linux 文件哈希和真实 Claude 缩略图检查。
 - 本次覆盖单个合成 PNG 的拖放。跨账户直接 OLE 拖入、微信、QQ、多屏、另存为及独立上传 API 均不在通过范围内。
+- `exercise.focus_explorer(session, folder)` 会连续三次核对本轮 Explorer 的窗口、进程和前台状态。拖放时保留可见的 Claude 目标。单独验证后台提醒时可传入 `minimize=client_window`，先最小化已核验的 Claude 窗口，再确认 Explorer 持续处于前台。身份变化或超时会中止测试，不会重新按回车或切换到日常桌面。
 - Anode 的编排进程与宿主用户共享文件权限。测试账户为普通本机用户，隔离范围包括测试 WSL 的网络、用户资料、输入与显示。Windows 系统服务和 Shell 仍然位于同一台机器。仅对可信源码运行本工具。
 
 ## 为什么让 Explorer 和 OLE 接收窗口使用同一账户
