@@ -21,7 +21,11 @@ class Lease:
         if config['test'] != (Path(os.environ['LOCALAPPDATA']) / 'Claude-WSL-Anode/account.sid').read_text():
             raise RuntimeError('Wrong account binding')
         self.lock = (Path(os.environ['LOCALAPPDATA']) / 'Claude-WSL-Anode/guard.lock').open('a+b')
-        msvcrt.locking(self.lock.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            msvcrt.locking(self.lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            self.lock.close()
+            raise RuntimeError('Another hidden desktop is busy; wait for it to finish') from None
         # WSL startup and model discovery can outlast the guard's 45 s window.
         # Timestamp the actual request without extending its validity.
         self.request = f'{self.tag}-{os.getpid()}-{int(time.time())}'

@@ -4,7 +4,44 @@
 
 这是单独维护的测试工具。被测的 Windows 和 Linux 桥接代码从本地 [Claude-WSL](https://github.com/Claude-WSL2/claude-wsl) 源码读取。仓库不含 Claude 客户端、Anode 二进制、WSL 镜像、个人资料或网关凭据。
 
-## 已部署主机
+## Codex 后台交互调试
+
+在已部署守护任务的机器上，从包含本仓库和被测检出的上级工作区打开 Codex。使用项目级 `anode_guard` 连接。它通过标准输入输出转发到原生 Anode MCP，加载工具列表和查询状态都不会启动桌面。无需常开 RDP，无需运行 `anode setup` 或注册第二个 Anode 服务。
+
+| 操作 | 参数 | 用途 |
+| --- | --- | --- |
+| `debug_status` | `{}` | 查看本连接的会话、测试进程和剩余时间 |
+| `debug_start` | `{"mode":"desktop"}` | 在隐藏 Windows 桌面打开测试文件夹，检查窗口、输入和拖动 |
+| `debug_start` | `{"mode":"wslg","checkout":"anode-wslg"}` | 启动指定检出的 WSLg Claude、原生对话框桥和完整 Explorer |
+| `debug_start` | `{"mode":"wslg","checkout":"anode-wslg","compare":true}` | 加开使用临时配置的 Windows 原版 Claude，复用同一份模型列表 |
+| `debug_stop` | `{}` | 关闭本轮桌面，等待守护任务恢复，清理临时文件 |
+
+1. 启动前核对被测分支、未提交改动和 `outputs/Desktop-Drop.cs`。示例目录仅用于基线。只对已审阅的可信检出使用此工具，检出必须是工作区的直接子目录。两种模式都需要日常隔离工作区运行且固定出口核验通过。若其他任务已占用，等待它结束。启动失败后不得改用前台。
+2. 用 `seat_windows` 对照进程号和窗口 ID，再用 `seat_observe` 或 `seat_screenshot` 查看状态。窗口截图坐标以 1440×900 为准。控件支持 `seat_element` 和 `seat_wait`。有焦点切换时先用 `seat_window`，再重新检查窗口和控件焦点。尤其注意 Ctrl+U 后文件选择器可能已打开但未获焦，按 `dialogHost`、`#32770` 和标题共同定位。不要根据标题猜测焦点或重放结果不确定的输入。
+3. 可用 `seat_click`、`seat_key`、`seat_type`、`seat_move`、`seat_scroll` 和 `seat_drag`。每次操作后检查实际结果。拖动工具返回成功只能说明发出了手势。要验证附件交付，仍需使用下方专项回归检查命中、哈希和缩略图。只操作测试文件，勿发送聊天、登录或上传资料。
+4. 无论成功或失败，都在同一连接调用 `debug_stop`，核对 `restored` 和[故障检查](harness/README.md#失败时检查)。默认空闲 180 秒或从启动起 660 秒后回收，会等待正在执行的操作结束。正常断开会请求关闭。进程被强制终止时由原有系统任务恢复系统设置，仍需检查残留进程和文件。
+
+系统守护任务、专用用户、锁、出口监控和离线 WSL 与下面的回归脚本共用。临时 RDP 和防火墙切换仍可能影响本机服务。Anode 与宿主共享账户权限及 Windows 网络，隐藏桌面不提供文件安全隔离。MCP 不开放任意执行命令、宿主桌面切换、共享剪贴板或全局停止。正常调试期间保持查看器隐藏。Windows 对照进程用独立目录接收仅限本机的模型列表，不提供推理转发。
+
+### 在其他已部署工作区配置
+
+在本仓库根目录用 Python 3.10+ 运行 `python -m pip install -r requirements-mcp.txt`。建议用独立虚拟环境，运行 `python -IB -c "import mcp, PIL, sys; print(sys.executable)"` 确认隔离模式可导入依赖。将输出的解释器路径和本仓库的脚本绝对路径填入下方示例，加入受信任的上级工作区 `.codex/config.toml`。不要提交本机配置。
+
+在上级工作区运行 `codex mcp get anode_guard`，重新打开该工作区会话并调用 `debug_status`。新连接应返回 `active=false` 和 `state=idle`。直接从嵌套的 Git 仓库打开项目时可能不加载上级配置。双端对照还要求本机有 Windows Claude MSIX，被测检出的 `work/tests/background-desktop.py` 包含 `windows_exe` 和 `environment`。
+
+```toml
+[mcp_servers.anode_guard]
+command = 'C:\Python310\python.exe'
+args = ['-IBu', 'D:\src\anode-wslg-tests\harness\guard_mcp.py']
+env_vars = ["ProgramFiles", "COMPUTERNAME", "USERDOMAIN", "ComSpec", "WINDIR", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP", "SystemRoot"]
+startup_timeout_sec = 30
+tool_timeout_sec = 240
+enabled = true
+```
+
+在本仓库运行 `python -B -m unittest discover -s harness -p "test_*.py"` 做离线检查。要停用交互入口，先结束本轮会话，再把上面的 `enabled` 改为 `false` 并重新进入工作区。下面的专项回归仍可独立使用。
+
+## 已部署主机的选图和拖入专项回归
 
 在普通 PowerShell 中，从本仓库根目录运行。把路径换成要测试的可信源码检出。
 
