@@ -13,6 +13,95 @@ import runner
 
 
 class Safety(unittest.TestCase):
+    def test_child_slot_requires_explicit_not_found(self):
+        with patch.object(runner.ctypes, 'WinDLL') as api, patch.object(runner.ctypes, 'get_last_error') as error:
+            child = api.return_value.WTSGetChildSessionId
+            child.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, 'already exists'):
+                runner.check_child_slot()
+            child.return_value = 0
+            error.return_value = 5
+            with self.assertRaisesRegex(RuntimeError, 'Cannot verify'):
+                runner.check_child_slot()
+            error.return_value = 1168
+            runner.check_child_slot()
+
+    def test_rdp_fail_closed(self):
+        with patch.dict(runner.BG, ps=Mock()) as bg, patch.object(runner, 'check_child_slot') as slot, \
+                patch.object(runner.socket, 'socket') as sock:
+            for services, listener, reason in [(False, True, 'service'), (True, False, 'listener')]:
+                bg['ps'].return_value = json.dumps(dict(services=services, listener=listener))
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    runner.check_rdp()
+            slot.assert_not_called()
+            bg['ps'].return_value = b'{"services":true,"listener":true}'
+            slot.side_effect = RuntimeError('busy')
+            with self.assertRaisesRegex(RuntimeError, 'busy'):
+                runner.check_rdp()
+            sock.assert_not_called()
+            slot.side_effect = None
+            probe = sock.return_value.__enter__.return_value
+            for error, label in [(TimeoutError(), 'TCP timeout'), (ConnectionRefusedError(), 'connection failed')]:
+                probe.connect.side_effect = error
+                with self.assertRaisesRegex(RuntimeError, label):
+                    runner.check_rdp()
+                probe.connect.assert_called_once_with(('127.0.0.1', 3389))
+                probe.connect.reset_mock()
+            probe.connect.side_effect = None
+            runner.check_rdp()
+            probe.connect.assert_called_once_with(('127.0.0.1', 3389))
+            self.assertEqual(sock.return_value.__exit__.call_count, 3)
+
+    def test_startup_diagnostics_only_return_fixed_labels(self):
+        with patch.dict(runner.BG, ps=Mock(return_value=b'516')):
+            self.assertEqual(runner.startup_hint(b'private', 1), 'concurrent RDP TCP timeout (516)')
+        with patch.dict(runner.BG, ps=Mock(side_effect=RuntimeError('private'))):
+            for message, expected in [(b'Logon failure', 'authentication failed'),
+                                      (b'Failed to create child session', 'session creation failed'),
+                                      (b'timed out', 'startup timeout'), (b'', 'startup cause unknown')]:
+                self.assertEqual(runner.startup_hint(b'private ' + message, 1), expected)
+
+    def test_monitor_records_safe_reason_and_stops_on_first_failure(self):
+        for failure, detail in [(RuntimeError('private output'), 'status query failed (RuntimeError)'),
+                                (runner.BG['EgressUnavailable']('no lease'), 'no lease'),
+                                ('changed', 'gateway or expected IP changed')]:
+            session, _ = self.seat()
+            session.done = Mock()
+            session.done.wait.side_effect = [False, True]
+            session.expected = 'verified'
+            check = Mock(side_effect=[failure])
+            with patch.dict(runner.BG, verified=check):
+                session.monitor()
+            check.assert_called_once()
+            session.stop.touch.assert_called_once()
+            self.assertEqual(session.monitor_failure, detail)
+
+    def test_recovery_offline_powershell(self):
+        result = runner.sp.run([runner.PS, '-NoProfile', '-NonInteractive', '-File',
+                                runner.HERE / 'Test-GuardRecovery.ps1'],
+                               capture_output=True, timeout=20, check=True)
+        self.assertIn(b'Guard recovery checks passed', result.stdout)
+
+    def test_recovery_delayed_or_pending(self):
+        for pending in (True, False):
+            session, _ = self.seat()
+            session.guard_requested = True
+            session.started = False
+            session.seat = None
+            session.watcher = Mock()
+            session.done, session.lease = Mock(), Mock()
+            session.remove_run = Mock()
+            end = 'recovery pending' if pending else 'restored'
+            session.phases.side_effect = [['restoring']] * 94 + [[end]]
+            with patch.object(runner.time, 'sleep'):
+                if pending:
+                    with self.assertRaisesRegex(RuntimeError, 'recovery pending'):
+                        session.close()
+                    session.remove_run.assert_not_called()
+                else:
+                    session.close()
+                    session.remove_run.assert_called_once()
+
     def test_installer_pins_script(self):
         expected = hashlib.sha256((runner.HERE / 'task.ps1').read_bytes()).hexdigest().upper()
         installer = (runner.HERE.parent / 'Manage-Guard.ps1').read_text(encoding='utf8')
@@ -126,6 +215,14 @@ class Safety(unittest.TestCase):
         with patch.object(runner.sp, 'run', return_value=failed):
             with self.assertRaisesRegex(RuntimeError, '^Mouse check failed at release, line 51$'):
                 runner.Session.cli(session, 'exec')
+
+    def test_exec_timeout_reports_only_stage_and_category(self):
+        session, _ = self.seat()
+        session.cmd, session.env = ['anode'], {}
+        failed = Mock(returncode=2, stdout=b'', stderr=b'--timeout private-value')
+        with patch.object(runner.sp, 'run', return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, r'^Anode failed at exec \(2\) broker, timeout$'):
+                runner.Session.cli(session, 'exec', '-Stage', 'broker')
 
     def test_slow_seat_collects_one_drag_without_replaying(self):
         s = SimpleNamespace(source='explorer', prefix='cw123456abcdef', seat=2, parent=1,

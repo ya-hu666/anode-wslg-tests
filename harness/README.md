@@ -1,8 +1,33 @@
 # 运行边界与故障检查
 
+## 分项回归
+
+在独立测试仓库根目录运行 `python -B -m unittest discover -s harness` 可检查离线用例。模拟控件和图片只验证判定逻辑。
+
+下列命令会通过受守护的 stdio MCP 启动真实隐藏桌面。逐项执行，先确认固定出口、守护任务空闲及被测检出。失败后停止，按文末说明检查恢复状态。
+
+| 命令 | 判定范围 |
+| --- | --- |
+| `python -Bu harness/workflows.py handoff` | 两个 MCP 连接验证排队、跨租期续租、15 分钟空闲回收、恢复后领取与截图 |
+| `python -Bu harness/workflows.py reopen` | 同一连接正常关闭后重开，两次读取 Explorer 控件 |
+| `python -Bu harness/workflows.py idle` | 等待真实空闲回收，检查原因，再重开 |
+| `python -Bu harness/workflows.py capture` | 检查截图能解码、尺寸为 1440×900 且非纯色 |
+| `python -Bu harness/workflows.py compare --checkout anode-wslg` | 核对暂存的桥接源码哈希、双端窗口身份、截图、UIA、AT-SPI 及导入初始状态 |
+| `python -Bu harness/workflows.py dialog --checkout anode-wslg` | 双端切换后，从 WSLg 的提示框按一次 Ctrl+U，检查原生文件名框的中文输入、退格、取消和零导入 |
+| `python -Bu harness/workflows.py draft --checkout anode-wslg` | 在测试草稿末尾输入单字，检查段落文本和选区。直接 Unicode 输入尚未通过 |
+| `python -Bu harness/workflows.py ime --checkout ime-wslg-fix` | 补齐专用离线发行版的 Fcitx 程序和数据，检查拼音状态、候选词上屏及选区。仅用于含输入法支持的可信检出 |
+
+在 `anode-wslg` 的 `e70752b` 上，双端切换、后台文件选择器获焦、中文文件名读回、退格、取消和零导入已通过。另一次专项验证了选图、完整 Explorer 拖入、正式覆盖窗口命中、两份哈希与两张缩略图。未验证 Claude 拖出。Anode v0.11.5 单个执行任务最多 1800000 毫秒，WSLg 会话预留 180 秒用于收尾，按实际返回的剩余时间操作。
+
+拼音用例会从无网络命名空间读取系统组件，只在离线测试发行版补齐缺失文件，保留这些文件以供后续测试。输入法状态不能证明字符已上屏。若文本不符或选区不明，立即停止，不自动重发按键或删除草稿。若返回清理未确认，先按下方故障检查核对系统状态，禁止开启新会话。
+
+旧版 180 秒空闲配置下，正常关闭重开、自然回收后重开、1440×900 非纯色截图和双端只读检查均在真实隐藏桌面通过。调整时限后需重新验收。Linux 文档和输入框可能同时标记焦点，输入前必须同时核对前台进程、窗口和唯一可见且可编辑的焦点控件。文件名框中的 Unicode 输入不证明中文输入法组词或 Claude 草稿编辑成功。
+
+启动时若守护任务正在运行，按本连接的队列状态等待，不接管已有桌面。关闭后须核对系统恢复结果。若 `cause` 为 `egress`，检查 `monitorFailure`。`status query timeout` 表示查询超时，无法据此确认 IP 变化。`probes=0/2` 表示没有探测端点确认预期 IP，至少需要两个独立端点。遇到 `stale` 或 `no lease` 时先恢复隔离工作区的出口核验，不得直连。
+
 ## MCP 交互调试的验证范围
 
-在两个仓库的共同父目录按[接入说明](../README.md#codex-后台交互调试)加载 `anode_guard`。查询 `debug_status` 只反映本连接，其他任务可能仍持有全局锁。发现占用时等待原任务结束，不要停止其他会话。
+在两个仓库的共同父目录按[接入说明](../README.md#codex-后台交互调试)加载 `anode_guard`。`debug_status` 同时返回本连接的 `active` 和全局的 `desktopBusy`、`waiting`、`recoveryPending`。发现占用时等待原任务结束，不要停止其他会话。
 
 | 场景 | 已核对的结果 | 仍需单独验证 |
 | --- | --- | --- |
@@ -57,7 +82,22 @@
 ## 失败时检查
 
 1. 检查日常 Linux 工作区是否在运行、固定出口检测是否新鲜并有有效租约。失败时禁止切换到 Windows 直连。默认模型列表模式下看到连接告警属于预期。探测请求失败时不自动重发。
-2. 用 Get-ScheduledTaskInfo AnodeWslgTests-Guard 查看最近一次结果。Program Files 下 AnodeWslgTests 目录的 phase.txt 记录本轮阶段，正常顺序为 initial、protected、ready、restoring、restored。failure.txt 可能保留上一次启动错误。禁止同时运行旧版和新版测试。
+2. 用 Get-ScheduledTaskInfo AnodeWslgTests-Guard 查看最近一次结果。Program Files 下 AnodeWslgTests 目录的 phase.txt 记录本轮阶段，正常顺序包含 initial、profiles、protected、ready、restoring 和 restored。profiles 记录本轮临时开启的防火墙配置，收尾阶段分别记录 RDP 是否禁用以及 TCP 或 UDP 是否仍在监听。failure.txt 可能保留上一次启动错误。禁止同时运行旧版和新版测试。
 3. 确认 CWDesktopTest 处于禁用状态、3389 没有 TCP 或 UDP 监听，RDP 和防火墙恢复到原状态。守护进程异常终止或断电可能中断清理。监听仍运行时保留阻断规则，先由管理员检查配置。不要直接删除防火墙规则。
 4. 本机 LOCALAPPDATA 下的 Claude-WSL-Anode 保存 anode.exe、account.sid、test-logon.xml 及运行时临时目录。不要复制或提交这些内容。测试账户 AppData 下的 Claude-WSL-Test-Distro 是持久化磁盘。运行中只更新桥接程序，客户端版本以导入时为准。
 5. 只有单次请求会从名称绑定的注册表项读取，受保护的任务脚本不接收命令行参数。普通测试用户没有任务编辑权。更新 task.ps1 时审阅全部变化，使用 LF 后重新计算 SHA-256 并同步安装器校验值。管理员手动执行 Upgrade 后才生效。
+
+
+### Anode 启动检查
+
+守护报告 `ready` 后，控制端检查 TermService、UmRdpService、3389 的 TCP 监听进程以及当前父会话是否已有子会话。只有确认没有子会话时才向 `127.0.0.1:3389` 发起一次限时 2 秒的 TCP 连接，随即关闭，不发送凭据或应用数据。启动前再次检查守护阶段和出口监控。检查失败时走原有清理流程，不重试、不改防火墙。
+
+`RDP loopback TCP timeout` 表示启动前的本机探测超时。探测成功只能确认当时的 IPv4 回环可达性。Anode 返回非零退出码时，控制端检查同一时段 RDPClient 日志中的 1026 事件。仅出现一条且原因为 516 时报告 `concurrent RDP TCP timeout (516)`，仍需核对事件是否属于本次启动。其余情况按已知错误文本给出认证、会话创建、启动超时或未知分类，不转发原始输出和事件正文。无需重装守护，新建的 MCP 连接会加载新版控制端。
+
+### 守护恢复超时
+
+关闭 RDP 后，守护最多进行 45 次检查，间隔 1 秒。连续 3 次确认 RDP 已禁用、3389 无 TCP 和 UDP 监听后，再检查测试账户和本轮规则。控制端最多等待 80 秒。若出现 `recovery pending`，停止桌面测试，保留队列和防火墙保护。
+
+先确认计划任务已空闲、没有其他会话、专用账户已禁用、RDP 已关闭且 3389 持续无监听。由管理员核对 Program Files 中的 phase.txt、两条规则和本轮配置记录后，在独立仓库执行 `.\Manage-Guard.ps1 -Mode Repair -RunId <phase.txt中的32位标识>`。只允许修复最后一轮匹配的失败记录。旧版缺少 profiles 时，必须从该次测试前的可信记录核实哪些配置原本关闭，再用 `-LegacyProfiles` 明确指定。无法核实时保留保护，禁止猜测。
+
+修复成功会追加 `repaired`。再查询 `debug_status`，确认 `recoveryPending=false` 且系统检查通过后再开始下一轮。离线回归用 `powershell.exe -NoProfile -File harness/Test-GuardRecovery.ps1`，覆盖监听延迟、短暂消失后重新出现、持续异常、账户未禁用、规则不匹配和部分恢复失败。

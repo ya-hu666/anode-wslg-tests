@@ -16,16 +16,18 @@ class Lease:
         self.tag = run.name
 
     def start(self):
-        import msvcrt
         config = json.loads((DIR / 'identity.json').read_bytes())
         if config['test'] != (Path(os.environ['LOCALAPPDATA']) / 'Claude-WSL-Anode/account.sid').read_text():
             raise RuntimeError('Wrong account binding')
-        self.lock = (Path(os.environ['LOCALAPPDATA']) / 'Claude-WSL-Anode/guard.lock').open('a+b')
-        try:
-            msvcrt.locking(self.lock.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            self.lock.close()
-            raise RuntimeError('Another hidden desktop is busy; wait for it to finish') from None
+        gate = getattr(self, 'admission', None)
+        if gate is not None:
+            if gate.queue.handle is None or gate.queue.handle.closed or gate.before is None:
+                raise RuntimeError('Desktop admission expired')
+        else:
+            from desktop_queue import try_lock
+            self.lock = try_lock(Path(os.environ['LOCALAPPDATA']) / 'Claude-WSL-Anode')
+            if not self.lock:
+                raise RuntimeError('Another hidden desktop is busy')
         # WSL startup and model discovery can outlast the guard's 45 s window.
         # Timestamp the actual request without extending its validity.
         self.request = f'{self.tag}-{os.getpid()}-{int(time.time())}'

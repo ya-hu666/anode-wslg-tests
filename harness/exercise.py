@@ -83,14 +83,33 @@ def onboard(s):
 def dialog_action(s, dialog, role, names, action, *args):
     current = window(s, s.host, '#32770', 'Claude Desktop · 打开')
     require(current['windowId'] == dialog['windowId'], 'Dialog changed')
+    if not current['foreground']:
+        act(s, 'window', current['windowId'], 'focus')
+    focus(s, current)
     snapshot = json.loads(s.cli('inspect', current['windowId'], '--json'))
     matches = [e for e in snapshot['elements'] if e['role'] == role and e['enabled']
                and not e['offscreen'] and action in e['actions'] and e['name'].startswith(names)]
     require(len(matches) == 1, 'Missing or ambiguous file dialog control ' + role)
+    focus(s, current)
     act(s, 'element', snapshot['snapshotId'], matches[0]['id'], action, *args)
 
 
 def upload(s, digest):
+    w = client(s)
+    rect = w['bounds']
+    if rect['x'] + rect['width'] <= 1081 or rect['y'] + rect['height'] < 760:
+        act(s, 'window', w['windowId'], 'maximize')
+        # RAIL reports the old bounds until the guest has handled the resize.
+        for _ in range(18):
+            current = window(s, s.renderer, 'RAIL_WINDOW', w['title'])
+            require(w['windowId'] == current['windowId'], 'Claude replaced after maximize')
+            rect = current['bounds']
+            if rect['x'] + rect['width'] > 1081 and rect['y'] + rect['height'] >= 760:
+                break
+            time.sleep(.35)
+        focus(s, w)
+    require(rect['x'] < 1081 < rect['x'] + rect['width'] and rect['y'] < 476 < rect['y'] + rect['height'],
+            'Drag destination outside Claude: ' + str(rect))
     clear(s)
     w = client(s)
     act(s, 'key', 'ctrl+u')

@@ -10,22 +10,41 @@
 
 | 操作 | 参数 | 用途 |
 | --- | --- | --- |
-| `debug_status` | `{}` | 查看本连接的会话、测试进程和剩余时间 |
+| `debug_status` | `{}` | 查看本连接、全局占用、排位、恢复状态及剩余时间 |
+| `debug_enqueue` | `{}` | 只申请排位，重复申请保留原排位 |
+| `debug_queue` | `{}` | 查询排位、前方等待数和领取剩余秒数 |
+| `debug_wait` | `{"seconds":120}` | 最多等 120 秒，轮到或取消时提前返回 |
+| `debug_cancel` | `{}` | 取消自己的排队申请 |
+| `debug_resume` | `{"resumeToken":"<仅原连接保存的凭据>"}` | 断线后 5 分钟内恢复排位，成功后凭据轮换 |
 | `debug_start` | `{"mode":"desktop"}` | 在隐藏 Windows 桌面打开测试文件夹，检查窗口、输入和拖动 |
 | `debug_start` | `{"mode":"wslg","checkout":"anode-wslg"}` | 启动指定检出的 WSLg Claude、原生对话框桥和完整 Explorer |
 | `debug_start` | `{"mode":"wslg","checkout":"anode-wslg","compare":true}` | 加开使用临时配置的 Windows 原版 Claude，复用同一份模型列表 |
+| `debug_guest` | `{"kind":"observe"}` | WSLg 启动时加 `"accessibility":true`，读取 AT-SPI 控件、焦点和可用的文本选区 |
+| `debug_guest` | `{"kind":"hashes"}` | 核对本轮 WSLg 测试 PNG 的导入数量和哈希 |
 | `debug_stop` | `{}` | 关闭本轮桌面，等待守护任务恢复，清理临时文件 |
 
 1. 启动前核对被测分支、未提交改动和 `outputs/Desktop-Drop.cs`。示例目录仅用于基线。只对已审阅的可信检出使用此工具，检出必须是工作区的直接子目录。两种模式都需要日常隔离工作区运行且固定出口核验通过。若其他任务已占用，等待它结束。启动失败后不得改用前台。
 2. 用 `seat_windows` 对照进程号和窗口 ID，再用 `seat_observe` 或 `seat_screenshot` 查看状态。窗口截图坐标以 1440×900 为准。控件支持 `seat_element` 和 `seat_wait`。有焦点切换时先用 `seat_window`，再重新检查窗口和控件焦点。尤其注意 Ctrl+U 后文件选择器可能已打开但未获焦，按 `dialogHost`、`#32770` 和标题共同定位。不要根据标题猜测焦点或重放结果不确定的输入。
 3. 可用 `seat_click`、`seat_key`、`seat_type`、`seat_move`、`seat_scroll` 和 `seat_drag`。每次操作后检查实际结果。拖动工具返回成功只能说明发出了手势。要验证附件交付，仍需使用下方专项回归检查命中、哈希和缩略图。只操作测试文件，勿发送聊天、登录或上传资料。
-4. 无论成功或失败，都在同一连接调用 `debug_stop`，核对 `restored` 和[故障检查](harness/README.md#失败时检查)。默认空闲 180 秒或从启动起 660 秒后回收，会等待正在执行的操作结束。正常断开会请求关闭。进程被强制终止时由原有系统任务恢复系统设置，仍需检查残留进程和文件。
+4. 无论成功或失败，都在同一连接调用 `debug_stop`，核对 `cleanupConfirmed` 和[故障检查](harness/README.md#失败时检查)。空闲 15 分钟或连续使用 60 分钟后回收。`usableSecondsLeft` 同时考虑当前原生租约，单次租约 580 秒，由原连接提前续租。状态查询和续租不重置空闲计时。重开后旧窗口和控件引用失效。进程被强制终止时由原有系统任务恢复系统设置，仍需检查残留进程和文件。
+
+Linux 控件的焦点和坐标只描述来宾应用。输入前仍须核对隐藏桌面的前台窗口、进程、遮挡和截图。出现 `truncated`、`errors` 或节点 `partial` 时，不可据此断定某控件或选区不存在。不要在日志中记录编辑区内容。参见[分项回归说明](harness/README.md#分项回归)。
 
 系统守护任务、专用用户、锁、出口监控和离线 WSL 与下面的回归脚本共用。临时 RDP 和防火墙切换仍可能影响本机服务。Anode 与宿主共享账户权限及 Windows 网络，隐藏桌面不提供文件安全隔离。MCP 不开放任意执行命令、宿主桌面切换、共享剪贴板或全局停止。正常调试期间保持查看器隐藏。Windows 对照进程用独立目录接收仅限本机的模型列表，不提供推理转发。
 
+### 多任务交接
+
+每个任务使用独立的持久 MCP 连接。`debug_status.active` 只表示本连接是否已启动，`desktopBusy` 反映桌面占用，`queueState` 反映排队状态。直接 `debug_start`，若返回 `state=queued`，保留首次返回的恢复凭据，勿输出、写入日志或提交。排队期间可以继续其他工作。排位从 1 开始，`tasksAhead` 不含正在操作桌面的任务。原持有者看到等待人数后自主释放。
+
+优先在活跃任务后台调用 `debug_wait`。支持 MCP 日志订阅的客户端可设置 `logging/setLevel` 为 `notice`，接收本连接的 `desktop_ready`。提醒不能代替领取，不保证唤醒已结束的任务。没有通知时用 `debug_queue` 查询，队首建议间隔 30 秒，其他位置 90 秒。核对 `state=ready` 和源码后按原参数再次调用 `debug_start`。必须收到 `active=true` 后才能观察或操作。首次领取超时移至队尾，连续两次错过则取消。
+
+领取期为 5 分钟。排队断线后另有 5 分钟恢复期，恢复期间暂停领取计时。断线前还剩 2 分钟，重连后仍有 2 分钟。断线期间才轮到自己则恢复后有完整的 5 分钟。超过恢复期重新申请。已启动的会话断线后清理，禁止接管。放弃等待用 `debug_cancel`。队列存放于当前用户的 `%LOCALAPPDATA%\Claude-WSL-Anode\queue-v1.sqlite`。MCP、runner 和 reply 共用文件锁和队列。出现 `recoveryPending` 或恢复异常时按故障检查核实系统状态，不要删除锁或数据库。
+
+升级后重新加载 MCP，新连接应列出 `debug_queue`。旧连接只受原文件锁保护，无法保证排队顺序。旧版守护会显示 `legacyGuard`，仍限制在 660 秒。先结束活动会话，再以管理员权限执行 `Manage-Guard.ps1 -Mode Upgrade`。从原 20 分钟版本升级时会保留 `task.previous`，从 65 分钟版本升级恢复逻辑时会另存 `task.pre-recovery`。需要回滚脚本时在空闲状态执行 `Manage-Guard.ps1 -Mode Rollback`。
+
 ### 在其他已部署工作区配置
 
-在本仓库根目录用 Python 3.10+ 运行 `python -m pip install -r requirements-mcp.txt`。建议用独立虚拟环境，运行 `python -IB -c "import mcp, PIL, sys; print(sys.executable)"` 确认隔离模式可导入依赖。将输出的解释器路径和本仓库的脚本绝对路径填入下方示例，加入受信任的上级工作区 `.codex/config.toml`。不要提交本机配置。
+在本仓库根目录用 Python 3.10+ 运行 `python -m pip install -r requirements-mcp.txt`。建议用独立虚拟环境，运行 `python -IB -c "import mcp, PIL, psutil, sys; print(sys.executable)"` 确认隔离模式可导入依赖。将输出的解释器路径和本仓库的脚本绝对路径填入下方示例，加入受信任的上级工作区 `.codex/config.toml`。不要提交本机配置。
 
 在上级工作区运行 `codex mcp get anode_guard`，重新打开该工作区会话并调用 `debug_status`。新连接应返回 `active=false` 和 `state=idle`。直接从嵌套的 Git 仓库打开项目时可能不加载上级配置。双端对照还要求本机有 Windows Claude MSIX，被测检出的 `work/tests/background-desktop.py` 包含 `windows_exe` 和 `environment`。
 
@@ -78,9 +97,9 @@ Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList ('-NoProfile -File 
 
 ## 授权和卸载
 
-计划任务 `AnodeWslgTests-Guard` 按需运行，无登录或定时触发器。管理员安装受保护的固定脚本到 Program Files。任务使用 SYSTEM，安装用户只有任务读取和执行权限，管理员与 SYSTEM 保有管理权。普通请求只有随机编号、进程号和时间戳。守护进程核对请求用户、控制器所有者和测试账户 SID。它不执行检出中的命令，也不加载测试用户写入的脚本。控制器退出、释放请求或达到 20 分钟时恢复设置。任何以安装用户身份运行的进程都可能请求这项固定操作，请仅用于可信开发机。
+计划任务 `AnodeWslgTests-Guard` 按需运行，无登录或定时触发器。管理员安装受保护的固定脚本到 Program Files。任务使用 SYSTEM，安装用户只有任务读取和执行权限，管理员与 SYSTEM 保有管理权。普通请求只有随机编号、进程号和时间戳。守护进程核对请求用户、控制器所有者和测试账户 SID。它不执行检出中的命令，也不加载测试用户写入的脚本。控制器退出、释放请求或达到 65 分钟时恢复设置。任何以安装用户身份运行的进程都可能请求这项固定操作，请仅用于可信开发机。
 
-在普通 PowerShell 中使用下方命令卸载守护任务。先结束测试。仅删除任务和守护文件，保留禁用的测试账户、专用系统和凭据。升级受保护脚本时将 Uninstall 改成 Upgrade，重新确认 UAC。普通测试代码更新无需重新安装。
+在普通 PowerShell 中使用下方命令卸载守护任务。先结束测试。仅删除任务和守护文件，保留禁用的测试账户、专用系统和凭据。升级受保护脚本时将 Uninstall 改成 Upgrade，重新确认 UAC。普通测试代码更新无需重新安装。升级恢复逻辑后，守护将连续复查 RDP 和 3389，再恢复防火墙。若持续异常，按[守护恢复超时](harness/README.md#守护恢复超时)核实并修复。
 
 ```powershell
 $script = (Resolve-Path .\Manage-Guard.ps1).Path

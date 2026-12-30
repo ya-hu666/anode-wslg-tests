@@ -31,7 +31,7 @@ if($Stage -eq 'explorer'){
         if(Test-Path -LiteralPath "$PSScriptRoot\stop.request"){throw 'Stopped'}
         Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList ('"'+$folder+'"') -WindowStyle Normal
         [IO.File]::WriteAllText($log,"overlay $PID")
-        $end=[datetime]::UtcNow.AddMinutes(12)
+        $end=[datetime]::UtcNow.AddMinutes(62)
         while([datetime]::UtcNow -lt $end -and !(Test-Path -LiteralPath "$wd\end") -and
               !(Test-Path -LiteralPath "$PSScriptRoot\stop.request")){Start-Sleep -Milliseconds 250}
     } catch {

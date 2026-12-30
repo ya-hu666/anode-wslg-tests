@@ -32,6 +32,10 @@ def install(bundle):
                  'claude-clipboard-target', 'claude-clipboard-files'):
         paths[name] = LIB / name
     STATE.mkdir(exist_ok=True)
+    (STATE / 'inspect-enabled').unlink(missing_ok=True)
+    if 'accessible.py' in bundle:
+        paths['accessible.py'] = LIB / 'accessible.py'
+        paths['daemon'] = STATE / 'at-spi2-registryd'
     if 'preview-notify.py' in bundle:
         for name in ('preview-notify.py', 'preview-attention.py', 'preview-ime.py'):
             paths[name] = LIB / name
@@ -42,6 +46,8 @@ def install(bundle):
             stream.write(base64.b64decode(bundle[name], validate=True))
         tmp.chmod(0o755)
         tmp.replace(target)
+    if 'accessible.py' in bundle:
+        (STATE / 'inspect-enabled').touch()
     (STATE / 'netns-id').write_text(os.readlink('/proc/self/ns/net'))
     print('CW_OFFLINE', flush=True)
 
@@ -79,11 +85,43 @@ def user():
                       XDG_CONFIG_HOME=str(HOME / '.local/state/claude-wsl-gateway-tests'))
 
 
+def ime_profile(config, profile):
+    if os.getuid() != 1000:
+        raise RuntimeError('Expected offline test user')
+    folder = (HOME / '.config/fcitx5').resolve()
+    if not folder.is_relative_to(HOME):
+        raise RuntimeError('Unexpected config path')
+    folder.mkdir(parents=True, exist_ok=True)
+    for key, encoded in [('config', config), ('profile', profile)]:
+        target = folder / key
+        data = base64.b64decode(encoded, validate=True)
+        if target.is_symlink() or (target.exists() and target.read_bytes() != data):
+            raise RuntimeError('Preserve existing test IME config')
+        if not target.exists():
+            with target.open('xb') as out:
+                out.write(data)
+
+
 def line():
     raw = sys.stdin.buffer.readline(2**21)
     if not raw.endswith(b'\n'):
         raise EOFError()
     return raw.strip().removeprefix(b'\xef\xbb\xbf')
+
+
+def snapshot():
+    import socket
+    try:
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(5)
+            conn.connect(str(Path(os.environ['XDG_RUNTIME_DIR']) / 'inspect.sock'))
+            with conn.makefile('rb') as stream:
+                body = stream.read(262145)
+                if len(body) > 262144:
+                    return {'state': 'observation too large'}
+                return json.loads(body)
+    except (OSError, ValueError):
+        return {'state': 'observer unavailable'}
 
 
 def broker():
@@ -128,6 +166,12 @@ def broker():
                 value = line()
                 if value == b'stop':
                     break
+                if value in (b'observe', b'hashes') and not auth and settings.get('samplePrefix'):
+                    offline()
+                    data = snapshot() if value == b'observe' else samples(settings['samplePrefix'])
+                    payload = json.dumps(data, ensure_ascii=False).encode()
+                    print('EVIDENCE ' + base64.b64encode(payload).decode(), flush=True)
+                    continue
                 if not auth or delivered.is_set() or (reply.is_set() and not chat):
                     raise ValueError('Unexpected response')
                 response.append(json.loads(base64.b64decode(value, validate=True)))
@@ -142,7 +186,8 @@ def launch(args):
     if args[2:] in (native, alerts):
         if args[2:] == alerts:
             os.environ.update(CLAUDE_DESKTOP_ALERTS='auto', CLAUDE_DESKTOP_XIM='1')
-        cmd = ['/usr/bin/dbus-run-session', '--', '/usr/bin/python3', '-I', str(LIB / 'claude-native-dialogs'),
+        entry = 'accessible.py' if (STATE / 'inspect-enabled').exists() and args[2:] == native else 'claude-native-dialogs'
+        cmd = ['/usr/bin/dbus-run-session', '--', '/usr/bin/python3', '-I', str(LIB / entry),
                APP, '--password-store=basic', '--ozone-platform=x11', '--disable-quic',
                '--proxy-server=http://127.0.0.1:3128', '--proxy-bypass-list=localhost;127.0.0.1;[::1]']
     elif args[2:4] == [str(LIB / 'claude-clipboard-files'), 'drop'] and args[4:] in (['none'], ['select']):
@@ -159,13 +204,15 @@ def samples(prefix, cleanup=False):
         raise ValueError('Bad sample prefix')
     matches = {}
     for file in (HOME / 'Downloads/Imports').glob('*/' + prefix + '*.png'):
+        if file.is_symlink() or file.parent.is_symlink() or file.name in matches:
+            raise ValueError('Ambiguous imported sample')
         if file.is_file() and file.stat().st_size < 65536:
             matches[file.name] = hashlib.sha256(file.read_bytes()).hexdigest()
             if cleanup and file.name in (prefix + 'open.png', prefix + 'drop.png'):
                 file.unlink()
                 if not any(file.parent.iterdir()):
                     file.parent.rmdir()
-    print(json.dumps(matches))
+    return matches
 
 
 if __name__ == '__main__':
@@ -174,6 +221,6 @@ if __name__ == '__main__':
     if args == ['broker']:
         broker()
     elif args[:1] in (['samples'], ['cleanup']):
-        samples(args[1], args[0] == 'cleanup')
+        print(json.dumps(samples(args[1], args[0] == 'cleanup')))
     else:
         launch(args)
