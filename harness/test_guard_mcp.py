@@ -13,13 +13,19 @@ def result(obj, text=False):
 
 
 class Safety(unittest.IsolatedAsyncioTestCase):
+    def test_wslg_jobs_outlive_session_within_anode_ceiling(self):
+        self.assertLessEqual(g.runner.JOB_TIMEOUT_MS, 1_800_000)
+        self.assertLessEqual(g.session_limit('wslg', False) + 180, g.runner.JOB_TIMEOUT_MS // 1000)
+        self.assertEqual(g.session_limit('desktop', False), g.LIMIT)
+        self.assertEqual(g.session_limit('wslg', True), 660)
+
     def setUp(self):
         self.client = AsyncMock()
         self.b = g.Bridge(self.client, 'cwtest')
         self.status = dict(channel='cwtest', agentId='cwtestmcp', session=2, parentSession=1,
                            state='ready', agentReady=True, viewOnly=True, viewerVisible=False,
                            pointerGuard={'installed': True})
-        self.s = Mock(seat=2, desktop_only=True, expected='verified')
+        self.s = Mock(seat=2, desktop_only=True, expected='verified', monitor_failure=None)
         self.s.parent = 1
         self.s.stop.exists.return_value = False
         self.s.phases.return_value = ['ready']
@@ -100,6 +106,68 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         with patch.dict(g.runner.BG, verified=lambda: 'verified'):
             await self.b.dispatch('seat_wait', {'name': 'Open', 'windowId': 'id'})
         self.assertEqual(self.sent(), ['seat_status', 'seat_lease', 'seat_wait', 'seat_status', 'seat_lease'])
+
+    async def test_native_failure_redacted_and_never_replayed(self):
+        async def fail(name, args):
+            if name == 'seat_screenshot':
+                return g.types.CallToolResult(isError=True, content=[
+                    g.types.TextContent(type='text', text='capture failed: private-data')])
+            return await self.rpc(name, args)
+        self.client.call_tool.side_effect = fail
+        with patch.dict(g.runner.BG, verified=lambda: 'verified'), self.assertRaisesRegex(
+                RuntimeError, 'capture') as caught:
+            await self.b.dispatch('seat_screenshot', {})
+        self.assertNotIn('private-data', str(caught.exception))
+        self.assertEqual(self.sent().count('seat_screenshot'), 1)
+        self.s.close.assert_called_once()
+
+    async def test_lease_deadline_and_status_do_not_extend_idle(self):
+        self.b.lease_until = time.monotonic() + 20
+        original = self.b.idle
+        with patch.dict(g.runner.BG, verified=lambda: 'verified'):
+            state = await self.b.dispatch('debug_status', {})
+            self.assertEqual(state['usableSecondsLeft'], state['leaseSecondsLeft'])
+            self.assertEqual(self.b.idle, original)
+            with self.assertRaisesRegex(RuntimeError, 'Not enough time'):
+                await self.b.dispatch('seat_drag', {})
+        self.assertNotIn('seat_drag', self.sent())
+
+    async def test_idle_releases_channel_once(self):
+        release, finished = g.anyio.Event(), g.anyio.Event()
+        finished.set()
+        self.b.release_channel = release, finished
+        self.b.idle = 0
+        state = await self.b.dispatch('debug_status', {})
+        self.assertEqual(state['cause'], 'idle')
+        self.assertTrue(state['cleanupConfirmed'] and release.is_set())
+        self.assertIsNone(self.b.native)
+        await self.b.dispatch('debug_stop', {})
+        self.s.close.assert_called_once()
+
+    async def test_egress_failure_preserved_after_stop(self):
+        self.s.monitor_failure = 'status query timeout'
+        self.s.stop.exists.return_value = True
+        self.b.idle = 0
+        state = await self.b.dispatch('debug_status', {})
+        self.assertEqual(state['cause'], 'egress')
+        self.assertEqual(state['monitorFailure'], 'status query timeout')
+        self.assertEqual(await self.b.dispatch('debug_stop', {}), state)
+
+    async def test_desktop_rejects_guest(self):
+        with patch.dict(g.runner.BG, verified=lambda: 'verified'), self.assertRaisesRegex(
+                RuntimeError, 'WSLg inspection'):
+            await self.b.dispatch('debug_guest', {'kind': 'observe'})
+        self.assertNotIn('debug_guest', self.sent())
+
+    async def test_cleanup_failure_preserves_initial_stage_without_raw_logs(self):
+        self.s.close.side_effect = OSError('private cleanup detail')
+        with patch.dict(g.runner.BG, verified=lambda: 'verified'), self.assertRaisesRegex(
+                RuntimeError, 'WSLg inspection.*Cleanup unconfirmed') as caught:
+            await self.b.dispatch('debug_guest', {'kind': 'observe'})
+        self.assertNotIn('private cleanup detail', str(caught.exception))
+        state = await self.b.dispatch('debug_stop', {})
+        self.assertFalse(state['cleanupConfirmed'])
+        self.s.close.assert_called_once()
 
     def test_no_external_checkout(self):
         for path in ('..', '../outside', 'D:\\checkout', '//server/share', 'x:y', '', '.git'):

@@ -41,7 +41,7 @@ def main():
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             (root / 'pid').write_text(str(process.pid))
-            until = time.monotonic() + 710
+            until = time.monotonic() + 3720
             while (time.monotonic() < until and not (run / 'stop.request').exists()
                    and not (run / 'input/end').exists() and process.poll() is None):
                 time.sleep(.25)

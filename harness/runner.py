@@ -1,6 +1,9 @@
 """Persistent, offline WSLg test user. The primary guest owns all upstream traffic."""
 import argparse
+from contextlib import contextmanager
 import base64
+import ctypes
+import socket
 import hashlib
 import json
 import os
@@ -13,7 +16,8 @@ import subprocess as sp
 import threading
 import time
 
-from lease import Lease
+from desktop_queue import Queue
+from lease import Lease, DIR
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get('CLAUDE_WSL_ROOT', HERE.parents[1] / 'claude-wsl')).resolve()
@@ -21,6 +25,8 @@ BG = runpy.run_path(str(HERE / 'host.py'))
 BG['GATEWAY'] = runpy.run_path(str(HERE / 'desktop-gateway.py'), init_globals={'SOURCE_ROOT': ROOT})
 STATE = Path(os.environ['LOCALAPPDATA']) / 'Claude-WSL-Anode'
 EXE = STATE / 'anode.exe'
+# Anode v0.11.5 Tools.cs bounds executionTimeoutMs to 100..1800000.
+JOB_TIMEOUT_MS = 1_800_000
 PS = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
 DIGEST = '257414249fb8a82a550978e0732d7565ccdf9febacc01c3b1d15d2798bab5994'
 UPSTREAM = BG['UNPACK_HEADER'] + """
@@ -87,6 +93,163 @@ def build():
                stdout=dest, check=True, timeout=240)
 
 
+def baseline(*, wait_for_owner=False):
+    script = r"""
+$ErrorActionPreference='Stop'
+$task=Get-ScheduledTask -TaskName AnodeWslgTests-Guard
+[ordered]@{
+ ready=($task.State -eq 'Ready')
+ busy=($task.State -eq 'Running')
+ disabled=(!(Get-LocalUser CWDesktopTest).Enabled)
+ tcp=@([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object Port -eq 3389).Count
+ udp=@([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveUdpListeners() | Where-Object Port -eq 3389).Count
+ blocks=@(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Name -like 'CW-Anode-*').Count
+ deny=(Get-ItemPropertyValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections)
+ firewall=@(Get-NetFirewallProfile | Sort-Object Name | ForEach-Object {[int]$_.Enabled})
+} | ConvertTo-Json -Compress
+"""
+    deadline = time.monotonic() + 36
+    while True:
+        state = json.loads(BG['ps']('-Command', script))
+        if not wait_for_owner or not state['busy']:
+            break
+        require(time.monotonic() < deadline, 'Guard still in use. No session started.')
+        time.sleep(12)
+    require(state['ready'] and state['disabled'] and state['deny'] == 1 and
+            state['tcp'] == state['udp'] == state['blocks'] == 0 and len(state['firewall']) == 3,
+            'Check guard before continuing')
+    return state
+
+
+class Admission:
+    def __init__(self):
+        self.queue = Queue(STATE)
+        self.before = None
+        self.legacy = False
+
+    def request(self, action='status', token=None):
+        info = self.queue.request(action, token)
+        if info['recoveryPending'] and action in ('start', 'status', 'enqueue'):
+            try:
+                self.queue.recover(baseline)
+            except Exception:
+                # Never discard a newly issued ticket if restoration is still in progress.
+                info['warning'] = 'Restoration unconfirmed. Check guard, RDP, account and firewall.'
+                return info
+            # Never silently acquire after a delayed recovery check.
+            fresh = self.queue.request()
+            if 'resumeToken' in info:
+                fresh['resumeToken'] = info['resumeToken']
+            if action == 'start' and fresh['state'] == 'ready':
+                fresh['state'] = 'queued'
+            return fresh
+        return info
+
+    def prepare(self):
+        try:
+            self.before = baseline()
+            self.queue.record(self.before)
+            installed = digest(DIR / 'task.ps1')
+            self.legacy = installed.lower() == '128512b24b7b54ca30dc33566ab420412e6516b384dc17ca35000e8c16d59726'
+            require(self.legacy or installed == digest(HERE / 'task.ps1'), 'Unknown installed guard')
+        except BaseException:
+            self.queue.release(self.before is not None)
+            raise
+
+    def finish(self):
+        if self.queue.handle is None:
+            return
+        verified = False
+        try:
+            require(baseline(wait_for_owner=True) == self.before, 'Guard restoration mismatch')
+            verified = True
+        finally:
+            self.queue.release(verified)
+            self.before = None
+
+
+@contextmanager
+def admitted(session):
+    gate = Admission()
+    source = ROOT / 'outputs/Desktop-Drop.cs'
+    expected = digest(source)
+    try:
+        last = None
+        while True:
+            result = gate.request('start')
+            if result['state'] == 'starting':
+                break
+            require(not result['recoveryPending'], 'Check guard restoration before retrying')
+            if last != result['position']:
+                last = result['position']
+                print('Waiting for guarded desktop:', last, flush=True)
+            time.sleep(result['checkAfterSeconds'])
+        gate.prepare()
+        session.lease.admission = gate
+        require(digest(source) == expected, 'Checkout changed while queued')
+        yield
+    finally:
+        if gate.queue.handle:
+            gate.finish()
+        else:
+            gate.request('cancel')
+
+
+def check_child_slot():
+    # ERROR_NOT_FOUND means the parent has no child.
+    wts = ctypes.WinDLL('wtsapi32', use_last_error=True)
+    child = ctypes.c_ulong()
+    if wts.WTSGetChildSessionId(ctypes.byref(child)):
+        raise RuntimeError('RDP child session already exists')
+    require(ctypes.get_last_error() == 1168, 'Cannot verify RDP child session')
+
+
+def check_rdp():
+    script = r"""
+$ErrorActionPreference='Stop'
+$service=Get-CimInstance Win32_Service -Filter "Name='TermService'"
+$tcp=@(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 3389)
+[ordered]@{
+ services=($service.State -eq 'Running' -and (Get-Service UmRdpService).Status -eq 'Running')
+ listener=($tcp.Count -gt 0 -and !($tcp | Where-Object OwningProcess -ne $service.ProcessId))
+} | ConvertTo-Json -Compress
+"""
+    state = json.loads(BG['ps']('-Command', script))
+    require(state['services'], 'RDP service unavailable')
+    require(state['listener'], 'RDP TCP listener missing or wrong owner')
+    check_child_slot()
+    # No DNS, credentials, RDP negotiation or address fallback.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(2)
+            probe.connect(('127.0.0.1', 3389))
+    except TimeoutError:
+        raise RuntimeError('RDP loopback TCP timeout') from None
+    except OSError:
+        raise RuntimeError('RDP loopback TCP connection failed') from None
+
+
+def startup_hint(output, since):
+    # The RDP control runs out of process. Report correlation only.
+    script = r"""
+$log='Microsoft-Windows-TerminalServices-RDPClient/Operational'
+$from=[DateTimeOffset]::FromUnixTimeMilliseconds(%d).LocalDateTime
+$events=@(Get-WinEvent -FilterHashtable @{LogName=$log;Id=1026;StartTime=$from} -MaxEvents 2 -ErrorAction SilentlyContinue)
+if ($events.Count -eq 1 -and $events[0].Properties[1].Value -eq 516) { '516' }
+""" % since
+    try:
+        if BG['ps']('-Command', script).strip() == b'516':
+            return 'concurrent RDP TCP timeout (516)'
+    except (OSError, RuntimeError, sp.SubprocessError):
+        pass
+    for pattern, label in ((rb'authentication failed|logon failure', 'authentication failed'),
+                           (rb'failed to create (?:child )?session', 'session creation failed'),
+                           (rb'timed out|timeout', 'startup timeout')):
+        if re.search(pattern, output, re.I):
+            return label
+    return 'startup cause unknown'
+
+
 class Session:
     def __init__(self, provision=False, send=False, *, source='explorer'):
         require(digest(EXE) == DIGEST, 'Expected attested Anode v0.11.5')
@@ -107,9 +270,11 @@ class Session:
         self.seat = None
         self.started = False
         self.done = threading.Event()
+        self.monitor_failure = None
         self.watcher = threading.Thread(target=self.monitor, daemon=True)
 
     def cli(self, *args, timeout=32):
+        since = time.time_ns() // 1_000_000
         try:
             result = sp.run([*self.cmd, *map(str, args)], env=self.env, capture_output=True,
                             creationflags=sp.CREATE_NO_WINDOW, timeout=timeout)
@@ -121,7 +286,17 @@ class Session:
             if step:
                 self.running()
                 raise RuntimeError('Mouse check failed at %s, line %s' % (step[1].decode(), step[2].decode()))
-            raise RuntimeError('Anode failed at %s (%d)' % (args[0], result.returncode))
+            hints = []
+            if args[0] == 'start':
+                hints.append(startup_hint(result.stdout + (result.stderr or b''), since))
+            if args[0] == 'exec':
+                if '-Stage' in args and args[args.index('-Stage') + 1] in ('broker', 'boot', 'client', 'stop', 'explorer'):
+                    hints.append(args[args.index('-Stage') + 1])
+                message = (result.stdout + (result.stderr or b'')).lower()
+                hints.extend(word for word in ('timeout', 'invalid', 'maximum', 'range', 'denied', 'lease',
+                                               'connection', 'pipe') if word.encode() in message)
+            suffix = ' ' + ', '.join(hints) if hints else ''
+            raise RuntimeError('Anode failed at %s (%d)%s' % (args[0], result.returncode, suffix))
         return result.stdout.decode('utf-8-sig').strip()
 
     def phases(self):
@@ -150,7 +325,7 @@ class Session:
         self.check(cleanup=cleanup)
         log = (self.run if name == 'explorer' else self.out) / (name + '.log')
         log.unlink(missing_ok=True)
-        self.cli('exec', '--json', '--wait', '500', '--timeout', '850000', '--', PS, '-NoProfile',
+        self.cli('exec', '--json', '--wait', '500', '--timeout', str(JOB_TIMEOUT_MS), '--', PS, '-NoProfile',
                  '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', self.run / 'seat.ps1',
                  '-Seat', self.seat, '-ParentSession', self.parent, '-Stage', name)
         end = time.monotonic() + (165 if name == 'install' else 45)
@@ -188,10 +363,36 @@ class Session:
         files += [ROOT / 'work/linux' / ('claude-' + name) for name in
                   ('native-dialogs', 'desktop-drop', 'clipboard-files', 'clipboard-target')]
         bundle = {f.name: encode(f.read_bytes()) for f in files}
+        if getattr(self, 'accessibility', False):
+            from reply import stage_observer
+            bundle['accessible.py'] = encode((HERE / 'accessible.py').read_bytes())
+            bundle['daemon'] = encode(stage_observer())
+            require(BG['verified']() == self.expected, 'Changed exit during observation setup')
         code = files[0].read_text().partition("if __name__ == '__main__':")[0]
-        bootstrap = '\ninstall(' + repr(bundle) + ')\nuser()\nwait_display()\nbroker()\n'
+        if getattr(self, 'ime', False):
+            runtime = (HERE / 'ime_runtime.py').read_text(encoding='ascii')
+            data = BG['wsl']('/usr/bin/unshare', '--net', '/usr/sbin/runuser', '-u', 'claude', '--',
+                             '/usr/bin/python3', '-IB', '-c', runtime)
+            require(0 < len(data) < 32000000 and BG['verified']() == self.expected, 'IME setup failed')
+            (self.path / 'ime.bin').write_bytes(data)
+            code += '\n' + runtime.partition("if __name__ == '__main__':")[0]
+            code += """
+def ime_failure(kind, value, trace):
+    while trace.tb_next:
+        trace = trace.tb_next
+    print('IME_FAILURE', kind.__name__, trace.tb_lineno, flush=True)
+sys.excepthook = ime_failure
+"""
+            code += f"\noffline()\ninstall_ime({len(data)}, '{hashlib.sha256(data).hexdigest()}')\n"
+            for name in ('config', 'profile'):
+                bundle['fcitx5-' + name] = encode((ROOT / 'work/linux' / ('fcitx5-' + name)).read_bytes())
+        bootstrap = '\ninstall(' + repr(bundle) + ')\nuser()\n'
+        if 'fcitx5-profile' in bundle:
+            bootstrap += f"ime_profile({bundle['fcitx5-config']!r}, {bundle['fcitx5-profile']!r})\n"
+        bootstrap += 'wait_display()\nbroker()\n'
         (self.path / 'install.py').write_text(code + bootstrap, encoding='ascii')
-        (self.path / 'models.json').write_text(json.dumps(dict(models=json.loads(self.body), probe=self.send)))
+        (self.path / 'models.json').write_text(json.dumps(dict(models=json.loads(self.body), probe=self.send,
+                                                               samplePrefix=self.prefix)))
         (self.path / 'prefix').write_text(self.prefix)
         folder = self.path / self.prefix
         folder.mkdir()
@@ -208,8 +409,18 @@ class Session:
     def monitor(self):
         try:
             while not self.done.wait(3):
-                require(BG['verified']() == self.expected, 'Egress changed')
-        except Exception:
+                if BG['verified']() != self.expected:
+                    self.monitor_failure = 'gateway or expected IP changed'
+                    self.stop.touch()
+                    return
+        except Exception as error:
+            # Only the fixed labels from verified() are safe to forward to MCP.
+            if isinstance(error, BG['EgressUnavailable']):
+                self.monitor_failure = str(error)
+            elif isinstance(error, sp.TimeoutExpired):
+                self.monitor_failure = 'status query timeout'
+            else:
+                self.monitor_failure = 'status query failed (' + type(error).__name__ + ')'
             self.stop.touch()
 
     def verify_workspace(self):
@@ -218,6 +429,8 @@ class Session:
         self.expected = BG['verified']()
 
     def start(self):
+        require(getattr(self.lease, 'admission', None) and self.lease.admission.queue.handle,
+                'Acquire FIFO admission before preparing the workspace')
         require((ROOT / 'outputs/Desktop-Drop.cs').is_file(), 'Set CLAUDE_WSL_ROOT to the trusted project checkout')
         self.verify_workspace()
         self.body = upstream(self.expected)
@@ -245,6 +458,11 @@ class Session:
         (self.path / 'sid.txt').write_text(sid)
         for path, rights in [(self.path, 'RX'), (self.out, 'M')]:
             BG['run'](['icacls.exe', path, '/grant', '*' + sid + ':(OI)(CI)(' + rights + ')'])
+        self.running()
+        require(self.phases()[-1:] == ['ready'], 'Guard lost before RDP check')
+        check_rdp()
+        self.running()
+        require(self.phases()[-1:] == ['ready'], 'Guard lost before Anode start')
         self.started = True
         self.cli('start', '--hidden', '--no-background-rendering', '--state-dir', self.run / 'seat',
                  '--width', 1440, '--height', 900, timeout=60)
@@ -315,8 +533,11 @@ class Session:
             finally:
                 self.lease.release()
                 self.stop.touch()
-                for _ in range(65):
-                    if 'restored' in self.phases():
+                for _ in range(160):
+                    phase = self.phases()[-1:]
+                    if phase == ['recovery pending']:
+                        raise RuntimeError('Guard recovery pending; verify RDP and firewall')
+                    if phase == ['restored']:
                         self.remove_run()
                         break
                     time.sleep(.5)
@@ -330,24 +551,25 @@ def run(provision=False, send=False, progress=print, *, source='explorer'):
     ui = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ui)
     session = Session(provision, send, source=source)
-    try:
-        session.start()
-        if provision:
-            ui.onboard(session)
-        session.connected()
-        progress('Anode 隐藏会话、独立账户、真实 WSLg Claude 和 Gateway 模型列表')
-        if send:
-            progress('真实 Gateway 单次连接探测')
-        ui.upload(session, digest)
-        progress('Windows 原生文件选择、传输哈希及附件缩略图')
-        ui.drag(session, digest)
-        label = '完整 Windows 文件资源管理器 (explorer.exe)' if source == 'explorer' else 'Windows Shell 文件夹视图'
-        progress(label + ' 跨窗口 OLE 拖放、传输哈希及两张附件缩略图')
-        session.running()
-        require(BG['verified']() == session.expected, 'Egress changed')
-    finally:
-        if session.run.exists():
-            session.close()
+    with admitted(session):
+        try:
+            session.start()
+            if provision:
+                ui.onboard(session)
+            session.connected()
+            progress('Anode 隐藏会话、独立账户、真实 WSLg Claude 和 Gateway 模型列表')
+            if send:
+                progress('真实 Gateway 单次连接探测')
+            ui.upload(session, digest)
+            progress('Windows 原生文件选择、传输哈希及附件缩略图')
+            ui.drag(session, digest)
+            label = '完整 Windows 文件资源管理器 (explorer.exe)' if source == 'explorer' else 'Windows Shell 文件夹视图'
+            progress(label + ' 跨窗口 OLE 拖放、传输哈希及两张附件缩略图')
+            session.running()
+            require(BG['verified']() == session.expected, 'Egress changed')
+        finally:
+            if session.run.exists():
+                session.close()
 
 
 if __name__ == '__main__':

@@ -272,15 +272,16 @@ if __name__ == '__main__':
     parser.add_argument('--menu', action='store_true', help='Local fixture with a test-opened tray menu')
     args = parser.parse_args()
     session = ReplySession(args.live_chat, args.center, args.menu)
-    try:
-        session.start()
-        session.chat()
-    finally:
-        if session.run.exists():
-            try:
-                print('Text relay attempted:', session.attempted, 'Live:', session.live, flush=True)
-                print('Events:', [x for x in session.events() if x in
-                      ('TRAY', 'observer-ready', 'observer-off', 'generating', 'NOTIFY', 'AUTO',
-                       'SHOWN', 'CLICKED', 'MENU', 'ACTIVATE')])
-            finally:
-                session.close()
+    with runner.admitted(session):
+        try:
+            session.start()
+            session.chat()
+        finally:
+            if session.run.exists():
+                try:
+                    print('Text relay attempted:', session.attempted, 'Live:', session.live, flush=True)
+                    print('Events:', [x for x in session.events() if x in
+                          ('TRAY', 'observer-ready', 'observer-off', 'generating', 'NOTIFY', 'AUTO',
+                           'SHOWN', 'CLICKED', 'MENU', 'ACTIVATE')])
+                finally:
+                    session.close()

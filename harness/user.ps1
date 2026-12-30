@@ -54,6 +54,12 @@ function Start-Broker {
     [void]$proc.Start()
     try {
         $proc.StandardInput.WriteLine([Convert]::ToBase64String([IO.File]::ReadAllBytes("$PSScriptRoot\install.py")))
+        if (Test-Path -LiteralPath "$PSScriptRoot\ime.bin") {
+            $proc.StandardInput.Flush()
+            $file=[IO.File]::OpenRead("$PSScriptRoot\ime.bin")
+            try { $file.CopyTo($proc.StandardInput.BaseStream) } finally { $file.Dispose() }
+            $proc.StandardInput.BaseStream.Flush()
+        }
         if (Test-Path -LiteralPath "$PSScriptRoot\code.bin") {
             $proc.StandardInput.Flush()
             $file=[IO.File]::OpenRead("$PSScriptRoot\code.bin")
@@ -62,11 +68,27 @@ function Start-Broker {
         }
         $proc.StandardInput.WriteLine([IO.File]::ReadAllText("$PSScriptRoot\models.json"))
         $pending=$proc.StandardOutput.ReadLineAsync()
-        $end=[datetime]::UtcNow.AddMinutes(14)
+        $ticket=$null
+        $query=Join-Path $out 'inspect.request'
+        $end=[datetime]::UtcNow.AddMinutes(62)
         while([datetime]::UtcNow -lt $end -and !(Test-Path -LiteralPath "$PSScriptRoot\end")) {
+            if(!$ticket -and (Test-Path -LiteralPath $query) -and !(Test-Path "$PSScriptRoot\code.bin")){
+                if([IO.File]::ReadAllText($query) -cnotmatch '\A(observe|hashes) ([0-9a-f]{24})\z'){throw 'Bad observation'}
+                $ticket=$Matches[2]
+                $command=$Matches[1]
+                [IO.File]::Delete($query)
+                $proc.StandardInput.WriteLine($command)
+                $proc.StandardInput.Flush()
+            }
             if (!$pending.Wait(200)) {continue}
             $line=$pending.Result
             if($line -in 'CW_OFFLINE','CODE_READY','READY','MODELS','CONNECTED','DELIVERED') {Note $line}
+            elseif($line -cmatch '^IME_FAILURE [A-Za-z]{1,32} [0-9]{1,6}$'){Note $line; throw 'IME setup failed'}
+            elseif($ticket -and $line.StartsWith('EVIDENCE ') -and $line.Length -lt 1048576){
+                [IO.File]::WriteAllBytes("$out\$ticket.tmp",[Convert]::FromBase64String($line.Substring(9)))
+                [IO.File]::Move("$out\$ticket.tmp","$out\$ticket.json")
+                $ticket=$null
+            }
             elseif($line -cmatch '^TURN [0-9]{1,6}$' -and (Test-Path "$PSScriptRoot\code.bin")){
                 Note $line
                 $limit=[datetime]::UtcNow.AddSeconds(48)

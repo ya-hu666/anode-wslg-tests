@@ -30,6 +30,10 @@ class Unavailable(Exception):
     pass
 
 
+class EgressUnavailable(Unavailable):
+    pass
+
+
 def run(args, data=b'', timeout=30):
     result = subprocess.run(args, input=data, capture_output=True, timeout=timeout,
                             creationflags=subprocess.CREATE_NO_WINDOW,
@@ -78,10 +82,17 @@ def verified():
     expected = status.get('expected_ip')
     probes = status.get('probes', [])
     good = {p['endpoint'] for p in probes if p.get('ok') and p.get('ip') == expected}
-    if not (status.get('open') is True and status.get('monitor_alive') is True
-            and status.get('reason') == 'verified' and expected and len(good) >= 2
-            and 0 <= time.time() - status.get('verified_at', 0) < 12
-            and 'expires' in status.get('kernel_lease', '')
-            and not any(p.get('ip') and p['ip'] != expected for p in probes)):
-        raise Unavailable('固定出口未通过核验，禁止联网测试')
+    checks = {
+        'closed': status.get('open') is True,
+        'monitor': status.get('monitor_alive') is True,
+        'unverified': status.get('reason') == 'verified',
+        'expected IP': bool(expected),
+        f'probes={len(good)}/2': len(good) >= 2,
+        'stale': 0 <= time.time() - status.get('verified_at', 0) < 12,
+        'no lease': 'expires' in status.get('kernel_lease', ''),
+        'IP mismatch': not any(p.get('ip') and p['ip'] != expected for p in probes),
+    }
+    failures = [label for label, ok in checks.items() if not ok]
+    if failures:
+        raise EgressUnavailable('固定出口未通过核验，禁止联网测试 (' + ', '.join(failures) + ')')
     return str(ipaddress.IPv4Address(status['gateway'])), str(ipaddress.IPv4Address(expected))
